@@ -277,7 +277,7 @@ export const api = {
   skillRemove: (scope: SkillScope, workspaceId: string | null, directoryName: string, keepBackup: boolean) =>
     call<RemovedSkill>(COMMANDS.skillRemove, { request: { scope, workspaceId, directoryName, keepBackup } }),
   mcpOverview: (workspaceId: string | null) => call<McpOverview>(COMMANDS.mcpOverview, { workspaceId }),
-  memberResources: (workspaceId: string | null, provider: Provider, local = false) => call<MemberResourceCatalog>(COMMANDS.memberResources, { workspaceId, provider, local }),
+  memberResources: (workspaceId: string | null, provider: Provider | "opencode", local = false) => call<MemberResourceCatalog>(COMMANDS.memberResources, { workspaceId, provider, local }),
   mcpCatalog: () => call<McpCatalogEntry[]>(COMMANDS.mcpCatalog),
   mcpParse: (text: string, name?: string) => call<McpServerSpec[]>(COMMANDS.mcpParse, { request: { text, name: name ?? null } }),
   mcpInstall: (workspaceId: string | null, spec: McpServerSpec, providers: Provider[], scope: McpScope) =>
@@ -426,6 +426,7 @@ export const api = {
   },
   providerLoginCancel: (runId: string) => call<boolean>(COMMANDS.providerLoginCancel, { runId }),
   providerModels: (provider: Provider) => call<ProviderModel[]>(COMMANDS.providerModels, { provider }),
+  localOpencodeVersion: (update: boolean) => call<{ installed: string; latest: string; updateAvailable: boolean }>(COMMANDS.localOpencodeVersion, { update }),
   localStatus: () => call<LocalStatus>(COMMANDS.localStatus),
   localStart: () => call<string>(COMMANDS.localStart),
   localPull: (name: string, onEvent: (event: LocalPullEvent) => void) => {

@@ -113,6 +113,8 @@ pub struct ClaudeLaunchOptions {
     pub config_dir: Option<PathBuf>,
     /// Resolved per-worker catalog; MCP credentials never cross the renderer.
     pub resources: Option<(Vec<String>, std::collections::BTreeMap<String, serde_json::Value>)>,
+    /// Native OpenCode ACP uses the shared stdio session lifecycle.
+    pub opencode: bool,
     pub resource_plugins: Vec<PathBuf>,
 }
 
@@ -133,6 +135,7 @@ impl ClaudeLaunchOptions {
             local: None,
             config_dir: None,
             resources: None,
+            opencode: false,
             resource_plugins: Vec::new(),
         }
     }
@@ -142,7 +145,7 @@ impl ClaudeLaunchOptions {
     /// desktop wants to say about the session is said over the protocol.
     pub fn arguments(&self) -> Vec<String> {
         #[cfg(windows)]
-        if self.local.as_ref().is_some_and(|target| target.kind == crate::agents::local::LocalKind::Agent) {
+        if !self.opencode && self.local.as_ref().is_some_and(|target| target.kind == crate::agents::local::LocalKind::Agent) {
             const STDIO: &[u8] = include_bytes!("../../../../../runtime/agents/windows-local-stdio.mjs");
             let module = format!("data:text/javascript;base64,{}", crate::attachments::base64(STDIO));
             // The AppContainer can read the adapter, while Node's realpath
@@ -158,6 +161,7 @@ impl ClaudeLaunchOptions {
     /// that have no config option. `None` when there is nothing to say, so a
     /// plain session's request stays plain.
     pub fn session_meta(&self) -> Option<serde_json::Value> {
+        if self.opencode { return None }
         let mut meta = serde_json::Map::new();
         let mut disallowed = self.disallowed_tools.clone();
         if let Some(local) = &self.local {

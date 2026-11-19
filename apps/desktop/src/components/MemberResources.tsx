@@ -20,7 +20,7 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
   const [tab, setTab] = useState<"skills" | "mcps">("skills");
   const localHarness = worker.provider === "local" ? localAgentHarness(worker.model) : undefined;
   const harness = localHarness ?? worker.provider;
-  const supported = harness === "claude" || harness === "codex";
+  const supported = harness === "claude" || harness === "codex" || harness === "opencode";
   const custom = worker.resources !== undefined;
 
   useEffect(() => {
@@ -54,9 +54,9 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
     <section className="member-resources" aria-label={t("Skills and connections")}>
       <div className="row wrap">
         {localHarness && <label>Harness <select className="input" value={localHarness} onChange={(event) => onChange({
-          ...worker, model: localModelId("agent", parseLocalModel(worker.model).name, event.target.value === "codex" ? "codex" : "claude"),
+          ...worker, model: localModelId("agent", parseLocalModel(worker.model).name, event.target.value === "opencode" ? "opencode" : event.target.value === "codex" ? "codex" : "claude"),
         })}>
-          <option value="claude">Claude Code</option><option value="codex">Codex</option>
+          <option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option>
         </select></label>}
         <strong>{t("Skills and connections")}</strong>
         <select className="input" aria-label={t("Resource mode")} value={custom ? "custom" : "inherit"} onChange={(event) => event.target.value === "inherit" ? inherit() : patch({ skills: [], mcps: [] })}>

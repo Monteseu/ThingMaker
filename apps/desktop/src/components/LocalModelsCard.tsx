@@ -22,6 +22,19 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
   const loadProviderModels = useStore((s) => s.loadProviderModels);
   const openUrl = useStore((s) => s.openUrl);
   const [status, setStatus] = useState<LocalStatus | null>(null);
+  const [openCodeVersion, setOpenCodeVersion] = useState<Awaited<ReturnType<typeof api.localOpencodeVersion>>>();
+  const [checkingOpenCode, setCheckingOpenCode] = useState(false);
+  const checkOpenCode = async (update: boolean) => {
+    setCheckingOpenCode(true);
+    setProblem(null);
+    try {
+      setOpenCodeVersion(await api.localOpencodeVersion(update));
+    } catch (error) {
+      setProblem(String((error as { message?: string })?.message ?? error));
+    } finally {
+      setCheckingOpenCode(false);
+    }
+  };
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [downloads, setDownloads] = useState<Record<string, Download>>({});
@@ -147,6 +160,12 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
         </summary>
         <div className="local-foldout-content">
           <div className="provider-actions">
+            <strong>OpenCode {openCodeVersion?.installed}</strong>
+            <button type="button" className="button button-small" disabled={checkingOpenCode} onClick={() => void checkOpenCode(false)}>{t("Check for updates")}</button>
+            {openCodeVersion?.updateAvailable && <button type="button" className="button button-primary button-small" disabled={checkingOpenCode} onClick={() => void checkOpenCode(true)}>{t("Update")} · {openCodeVersion.latest}</button>}
+            {openCodeVersion && !openCodeVersion.updateAvailable && <span>{t("Up to date")}</span>}
+          </div>
+          <div className="provider-actions">
             {!installed ? (
               <button className="button button-primary button-small" onClick={() => void openUrl("https://ollama.com/download")} type="button">
                 {t("Get Ollama")}
@@ -179,7 +198,7 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
                 </div>
               )}
 
-              {!status.agentsAvailable && <p className="small muted local-line">{t("Install Codex or the Claude Code adapter to use local agents.")}</p>}
+              {!status.agentsAvailable && <p className="small muted local-line">{t("Install OpenCode, Codex or the Claude Code adapter to use local agents.")}</p>}
 
               <div className="local-section">
                 <span className="local-cap">{t("Installed")}</span>

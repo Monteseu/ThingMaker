@@ -250,7 +250,23 @@ fn local_launch(
             options.local = Some(LocalTarget { kind, model: name.clone(), served: name, window, home });
             Ok((LaunchTarget::executable(exe), AgentLaunch::Claude(options)))
         }
-        LocalKind::Agent if local::agent_harness(&id) == Some(Provider::Codex) => {
+        LocalKind::Agent if local::agent_harness(&id) == Some(local::AgentHarness::Opencode) => {
+            let binary = local::opencode::agent_binary().map_err(DesktopError::not_ready)?;
+            let served = local::prepare_agent_model(&name, window).map_err(DesktopError::not_ready)?;
+            let programs = binary.parent().map(Path::to_owned).into_iter().collect::<Vec<_>>();
+            sandbox::prepare(root, &home, &programs).map_err(DesktopError::unsupported)?;
+            #[cfg(windows)]
+            thingmaker_appcontainer::prepare_opencode_paths(root, &home).map_err(DesktopError::unsupported)?;
+            let (program, prefix_args) = sandbox::wrap(&binary, &[]).map_err(DesktopError::unsupported)?;
+            let mut options = ClaudeLaunchOptions::new(root, binary, vec!["acp".into(), "--pure".into()]);
+            options.opencode = true;
+            options.reserved = reserved;
+            options.resume = resume;
+            options.permission_mode = permission_for(record);
+            options.local = Some(LocalTarget { kind, model: name, served, window, home });
+            Ok((LaunchTarget { executable: program, prefix_args }, AgentLaunch::Claude(options)))
+        }
+        LocalKind::Agent if local::agent_harness(&id) == Some(local::AgentHarness::Codex) => {
             let binary = state.resolve_provider(Provider::Codex)?.program;
             let served = local::prepare_agent_model(&name, window).map_err(DesktopError::not_ready)?;
             let codex_home = home.join("codex");
@@ -1198,3 +1214,6 @@ mod recovery_tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod opencode_test;

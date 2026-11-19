@@ -188,6 +188,7 @@ impl AgentLaunch {
     /// the agent's own id for it.
     pub fn permission_mode_id(&self) -> &'static str {
         match self {
+            Self::Claude(options) if options.opencode => if options.permission_mode == PermissionStance::ReadOnly { "plan" } else { "build" },
             Self::Claude(options) => claude::launch::mode_id(options.permission_mode),
             Self::Codex(options) => codex::launch::sandbox_mode(options.permission_mode),
             Self::Gemini(options) => gemini::launch::mode_id(options.permission_mode),
@@ -235,6 +236,7 @@ impl AgentLaunch {
     pub fn environment(&self) -> Vec<(String, String)> {
         match self {
             Self::Claude(options) => match &options.local {
+                Some(local) if options.opencode => local::opencode::environment(local, options),
                 Some(local) => {
                     let mut env = local.environment();
                     if options.resources.is_some() {

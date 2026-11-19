@@ -51,7 +51,7 @@ it("selects a snapshot of a group and reports missing imported references", asyn
   await waitFor(() => expect(api.memberResources).toHaveBeenLastCalledWith("project", "claude"));
 });
 
-it.each([["@agent/gemma", "claude"], ["@agent/@codex/gemma", "codex"]])("loads the selected local harness catalog for %s", async (model, harness) => {
+it.each([["@agent/gemma", "claude"], ["@agent/@codex/gemma", "codex"], ["@agent/@opencode/gemma", "opencode"]])("loads the selected local harness catalog for %s", async (model, harness) => {
   render(<Editor worker={{ ...initial, provider: "local", model, resources: { skills: [], mcps: [] } }} />);
   fireEvent.click(await screen.findByRole("checkbox", { name: "art" }));
   expect(api.memberResources).toHaveBeenCalledWith(null, harness, true);

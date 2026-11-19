@@ -5042,6 +5042,7 @@ name = "thingmaker-supervisor"
 version = "1.2.0"
 dependencies = [
  "blake3",
+ "dunce",
  "ignore",
  "libc",
  "portable-pty",

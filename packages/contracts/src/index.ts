@@ -207,17 +207,20 @@ export function isRetiredModel(provider: Provider, model: { id: string; name: st
 }
 export function parseLocalModel(id: string | undefined): { kind: LocalKind; name: string } {
   if (!id) return { kind: "chat", name: "" };
+  if (id.startsWith("@agent/@opencode/")) return { kind: "agent", name: id.slice("@agent/@opencode/".length) };
   if (id.startsWith("@agent/@codex/")) return { kind: "agent", name: id.slice("@agent/@codex/".length) };
   if (id.startsWith("@agent/")) return { kind: "agent", name: id.slice("@agent/".length) };
   return { kind: "chat", name: id.startsWith("@chat/") ? id.slice("@chat/".length) : id };
 }
-export function localAgentHarness(id?: string): "claude" | "codex" | undefined {
+export type LocalAgentHarness = "claude" | "codex" | "opencode";
+export function localAgentHarness(id?: string): LocalAgentHarness | undefined {
+  if (id?.startsWith("@agent/@opencode/")) return "opencode";
   if (id?.startsWith("@agent/")) return id.startsWith("@agent/@codex/") ? "codex" : "claude";
   return undefined;
 }
 
-export function localModelId(kind: LocalKind, name: string, harness: "claude" | "codex" = "claude"): string {
-  if (kind === "agent" && harness === "codex") return `@agent/@codex/${name}`;
+export function localModelId(kind: LocalKind, name: string, harness: LocalAgentHarness = "claude"): string {
+  if (kind === "agent" && harness !== "claude") return `@agent/@${harness}/${name}`;
   return `@${kind}/${name}`;
 }
 export type LocalFit = "fits" | "tight" | "too_big";
@@ -1826,6 +1829,7 @@ export const COMMANDS = {
   ultraReviewDecide: "ultra_review_decide",
   ultraReviewDelete: "ultra_review_delete",
   ultraReviewPullRequests: "ultra_review_pull_requests",
+  localOpencodeVersion: "local_opencode_version",
   localStatus: "local_status",
   localStart: "local_start",
   localPull: "local_pull",
