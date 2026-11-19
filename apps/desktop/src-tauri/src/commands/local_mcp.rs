@@ -1,5 +1,6 @@
 //! Make selected stdio servers reachable by a Windows AppContainer harness.
-//! Each child still runs inside the same AppContainer. Credentials and config
+//! Selected programs run inside the same AppContainer. The built-in team relay
+//! connects to the host-owned delegation pipe. Credentials and config
 //! travel through inherited pipes, and the actor owns the bridge lifetime.
 use super::CommandResult;
 use crate::state::AppState;
@@ -34,10 +35,19 @@ pub async fn prepare(state: &AppState, config: &mut SessionActorConfig) -> Comma
                 .filter_map(|pair| Some((pair["name"].as_str()?.to_owned(), pair["value"].clone()))).collect();
             spec["env"] = Value::Object(env);
         }
-        spec
+        // Only the host-generated ACP entry can select the built-in relay.
+        // A catalog entry (including any extra fields in its JSON) is always sandboxed.
+        if *acp && spec["name"] == thingmaker_supervisor::delegation::mcp::SERVER_NAME {
+            use thingmaker_supervisor::delegation::socket::{SOCKET_ENV, TOKEN_ENV};
+            json!({"team": { "socket": spec["env"][SOCKET_ENV], "token": spec["env"][TOKEN_ENV] }})
+        } else {
+            json!({"sandbox": spec})
+        }
     }).collect();
     let runtime = super::web::windows_runtime(state).map_err(DesktopError::not_ready)?;
     let launcher = std::env::current_exe().map_err(|e| DesktopError::io(e.to_string()))?;
+    #[cfg(test)]
+    let launcher = std::env::var_os("THINGMAKER_WEB_TEST_DESKTOP").map(std::path::PathBuf::from).unwrap_or(launcher);
     let launch = json!({ "launcher": launcher, "workspace": workspace, "environment": environment, "servers": specs });
     let mut child = Command::new(runtime.join("node.exe"))
         .args(["-e", include_str!("../../../../../runtime/agents/local-mcp-bridge.cjs")])

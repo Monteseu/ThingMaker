@@ -63,6 +63,21 @@ async fn opencode_resumes_with_selected_resources() {
     .unwrap();
     let mut state = AppState::initialize(temp.path(), None).unwrap();
     state.home = Some(user_home);
+    use thingmaker_supervisor::delegation::{
+        jobs::{BoxFuture, Delegation, WorkerLauncher, WorkerSpec},
+        socket::{DelegationSocket, socket_path},
+    };
+    struct NoWorkers;
+    impl WorkerLauncher for NoWorkers {
+        fn launch(&self, _: WorkerSpec) -> BoxFuture<Result<SessionActor, DesktopError>> {
+            Box::pin(async { Err(DesktopError::unsupported("This test has no workers")) })
+        }
+        fn released(&self, _: &str) {}
+    }
+    let delegation = Delegation::new(Arc::new(NoWorkers), |_| {});
+    let socket = DelegationSocket::bind(delegation.clone(), socket_path(temp.path())).unwrap();
+    assert!(state.delegation.set(delegation).is_ok());
+    assert!(state.delegation_socket.set(socket).is_ok());
     let mut record = state
         .with_storage(|s| s.workspace_upsert(root.to_str().unwrap(), "probe", "probe"))
         .unwrap();
@@ -75,7 +90,7 @@ async fn opencode_resumes_with_selected_resources() {
     let memo = uuid::Uuid::new_v4().simple().to_string();
     let mut session = None;
     for resume in [false, true] {
-        let (mut target, mut launch) = build_launch(
+        let (mut target, launch) = build_launch(
             &state,
             &record,
             Provider::Local,
@@ -97,11 +112,25 @@ async fn opencode_resumes_with_selected_resources() {
         )
         .unwrap()
         .unwrap();
-        let files = apply_to_launch(resources, &mut launch).unwrap();
         let program = program_of(&target, &launch);
         let mut config = SessionActorConfig::new(target, launch);
         config.environment = launch_environment(&state).with_program_dir(&program);
-        config.resource_files = files;
+        let key = config.launch.session_id();
+        let mut launch = config.launch.clone();
+        crate::commands::delegation::prepare_orchestrator(
+            &state,
+            &key,
+            root.clone(),
+            &Combo::default(),
+            &mut launch,
+            &mut config,
+        );
+        config.resource_files = apply_to_launch(resources, &mut launch).unwrap();
+        config.launch = launch;
+        assert_eq!(config.mcp_servers[0]["name"], "team");
+        crate::commands::local_mcp::prepare(&state, &mut config)
+            .await
+            .unwrap();
         let actor = SessionActor::open(config).await.unwrap();
         let id = actor.snapshot().await.unwrap().agent_session_id.unwrap();
         if resume {
