@@ -170,7 +170,7 @@ impl WorkerLauncher for HostLauncher {
                 .ok_or_else(|| DesktopError::not_ready("the orchestrator's workspace is gone"))?;
             let record = super::workspace::ensure_trusted(&state, record)?;
             let reserved = SessionId::reserve();
-            let (target, mut launch) = super::session::build_launch(&state, &record, spec.slot.provider, spec.slot.model.clone(), spec.slot.effort.clone(), None, reserved.clone())?;
+            let (target, mut launch) = super::session::build_launch(&state, &record, spec.slot.provider, spec.slot.model.clone(), spec.slot.effort.clone(), None, reserved.clone(), Default::default())?;
             // Resolved once: the revision recorded is the one this launch used.
             let resolved = super::member_resources::resolve(&state, &spec.root, &spec.slot)?;
             let revision = revision_of(&state, &spec.root, &spec.slot, resolved.as_ref());
@@ -205,7 +205,7 @@ impl WorkerLauncher for HostLauncher {
                 .with_storage(|s| s.session_upsert(&record.id, &recorded, SessionOrigin::Desktop, spec.slot.provider))
                 .map_err(storage_error)?;
             if spec.slot.provider == Provider::Local && let Some(model) = &spec.slot.model {
-                let setup = super::session::LocalSessionSetup { model: model.clone(), resources: spec.slot.resources.clone() };
+                let setup = super::session::LocalSessionSetup { local_access: Default::default(), model: model.clone(), resources: spec.slot.resources.clone() };
                 state.with_storage(|s| s.setting_set("localSessionSetup", &row.id, &setup)).map_err(storage_error)?;
             }
             let parent_agent_id = state.agent_session_id(&spec.orchestrator);

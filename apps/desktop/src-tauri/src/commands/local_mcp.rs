@@ -10,6 +10,7 @@ use thingmaker_supervisor::{DesktopError, agents::{AgentLaunch, Provider}, super
 use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, process::Command};
 
 pub async fn prepare(state: &AppState, config: &mut SessionActorConfig) -> CommandResult<()> {
+    if config.launch.local_access() == Some(thingmaker_supervisor::agents::local::LocalAccess::User) { return Ok(()) }
     if config.launch.provider() != Provider::Local || matches!(&config.launch, AgentLaunch::Claude(o) if o.local.as_ref().is_some_and(|t| t.kind == thingmaker_supervisor::agents::local::LocalKind::Chat)) {
         return Ok(());
     }

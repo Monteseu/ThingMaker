@@ -54,7 +54,7 @@ it("selects a snapshot of a group and reports missing imported references", asyn
 it.each([["@agent/gemma", "claude"], ["@agent/@codex/gemma", "codex"], ["@agent/@opencode/gemma", "opencode"]])("loads the selected local harness catalog for %s", async (model, harness) => {
   render(<Editor worker={{ ...initial, provider: "local", model, resources: { skills: [], mcps: [] } }} />);
   fireEvent.click(await screen.findByRole("checkbox", { name: "art" }));
-  expect(api.memberResources).toHaveBeenCalledWith(null, harness, true);
+  expect(api.memberResources).toHaveBeenCalledWith(null, harness, true, "sandbox");
   expect(latest.resources?.skills).toEqual(["skill:user:art"]);
 });
 
@@ -62,7 +62,7 @@ it("changes a local agent's harness without losing its model or selected resourc
   render(<Editor worker={{ ...initial, provider: "local", model: "@agent/library/gemma:12b", resources: { skills: ["skill:user:art"], mcps: [] } }} />);
   await screen.findByRole("checkbox", { name: "art" });
   fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "codex" } });
-  await waitFor(() => expect(api.memberResources).toHaveBeenLastCalledWith(null, "codex", true));
+  await waitFor(() => expect(api.memberResources).toHaveBeenLastCalledWith(null, "codex", true, "sandbox"));
   expect(latest.model).toBe("@agent/@codex/library/gemma:12b");
   expect(latest.resources?.skills).toEqual(["skill:user:art"]);
   fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "claude" } });

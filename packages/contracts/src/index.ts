@@ -190,6 +190,7 @@ export const ORCHESTRATOR_PROVIDERS: readonly Provider[] = ["claude", "codex", "
 export type AccountView = { id: string; provider: Provider; label: string; isDefault: boolean; active: boolean; auth?: ProviderAuthStatus };
 export const ACCOUNT_PROVIDERS: readonly Provider[] = ["claude", "codex"] as const;
 
+export type LocalAccess = "sandbox" | "user";
 export type LocalKind = "chat" | "agent";
 
 /**
@@ -347,6 +348,7 @@ export type EventEnvelope = {
 };
 
 export type Snapshot = {
+  localAccess?: LocalAccess;
   handle: SessionHandle;
   /** The provider this attachment runs on, and so which account it spends. */
   provider: Provider;

@@ -150,7 +150,7 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
                 <i />
                 {state}
               </span>
-              <span className="chip small chip-private">{t("free · private")}</span>
+              <span className="chip small chip-private">{t("Local inference")}</span>
             </div>
             <div className="provider-sub">
               <span>{status?.version ? t("Ollama {version} · runs models on this computer", { version: status.version }) : t("Runs models on this computer through Ollama")}</span>
@@ -190,7 +190,7 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
                 <div className="local-get">
                   <div className="local-get-text">
                     <strong>{t("Allow local agents to reach Ollama")}</strong>
-                    <span className="small muted">{t("Local agents run in a Windows AppContainer, which can only reach this PC. To talk to Ollama it needs your permission once, and Windows asks for an administrator's approval. Chats work without it.")}</span>
+                    <span className="small muted">{t("Sandboxed agents need one-time Windows permission to reach Ollama on this PC.")}</span>
                   </div>
                   <button className="button button-primary button-small" onClick={() => void allowLoopback()} type="button">
                     {t("Allow")}

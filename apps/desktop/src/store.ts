@@ -7,6 +7,7 @@
  * session actor. Attention is raised for sessions the user is not looking at
  * when a turn settles, an agent asks for input, or its process exits.
  */
+import type { LocalAccess } from "@thingmaker/contracts";
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -455,7 +456,7 @@ type State = {
   /** Makes a preset (or none) what a new session starts with. */
   setDefaultPreset: (id: string | null) => Promise<void>;
   /** Starts a session led by the preset's orchestrator, with its workers. */
-  openSessionWithPreset: (workspaceId: string, preset: TeamPreset, message?: string) => Promise<void>;
+  openSessionWithPreset: (workspaceId: string, preset: TeamPreset, message?: string, localAccess?: LocalAccess) => Promise<void>;
   /**
    * Applies a preset to a live session. Workers change at once; the
    * orchestrator's model and effort are set through its own options. A
@@ -636,7 +637,7 @@ export function basenameOf(path: string): string {
  * so every caller names a session the same way.
  */
 /** Where a session's next message goes when it is another provider. */
-export type PendingProvider = { resources?: WorkerSlot["resources"]; provider: Provider; model?: string; effort?: string };
+export type PendingProvider = { localAccess?: LocalAccess; resources?: WorkerSlot["resources"]; provider: Provider; model?: string; effort?: string };
 /** The session a fork is copied from: open (`key`) or only in the list. */
 export type ForkSource = { workspaceId: string; agentSessionId: string; provider: Provider; key?: string };
 
@@ -732,7 +733,7 @@ function launchDefaults(defaults: SessionDefaults, provider: Provider): { model?
  * override the remembered ones, a team, and a first message that goes out as
  * soon as the agent is ready.
  */
-export type NewSessionLaunch = { resources?: WorkerSlot["resources"]; model?: string; reasoningEffort?: string; combo?: Combo; message?: string };
+export type NewSessionLaunch = { localAccess?: LocalAccess; resources?: WorkerSlot["resources"]; model?: string; reasoningEffort?: string; combo?: Combo; message?: string };
 
 /** The adapter's alias for its current Opus. */
 const CLAUDE_DEFAULT_MODEL = "opus";
@@ -2416,6 +2417,7 @@ export const useStore = create<State>((set, get) => ({
         ...launchDefaults(defaults, chosen),
         ...(launch?.model ? { model: launch.model } : {}),
         ...(launch?.reasoningEffort ? { reasoningEffort: launch.reasoningEffort } : {}),
+        ...(launch?.localAccess ? { localAccess: launch.localAccess } : {}),
         ...(launch?.resources ? { resources: launch.resources } : {}),
         ...(launch?.combo ? { combo: launch.combo } : {}),
       });
@@ -2821,6 +2823,7 @@ export const useStore = create<State>((set, get) => ({
         provider: pending.provider,
         ...launchDefaults(get().sessionDefaults, pending.provider),
         ...(model ? { model } : {}),
+        ...(pending.localAccess ? { localAccess: pending.localAccess } : {}),
         ...(pending.resources ? { resources: pending.resources } : {}),
         ...(pending.effort ? { reasoningEffort: pending.effort } : {}),
         ...(team ? { combo: team } : {}),
@@ -2974,12 +2977,13 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  async openSessionWithPreset(workspaceId, preset, message) {
+  async openSessionWithPreset(workspaceId, preset, message, localAccess) {
     const { provider, model, effort, resources } = preset.orchestrator;
     await get().openSession(workspaceId, { mode: "new" }, provider, {
       ...(model ? { model } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       combo: preset.combo,
+      ...(localAccess ? { localAccess } : {}),
       ...(resources ? { resources } : {}),
       ...(message ? { message } : {}),
     });

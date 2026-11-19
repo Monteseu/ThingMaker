@@ -3,6 +3,20 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires OpenCode, ThingMaker's Windows launcher, loopback permission and Gemma in Ollama"]
 async fn opencode_resumes_with_selected_resources() {
+    check_access("@agent/@opencode/gemma4:12b", LocalAccess::Sandbox).await;
+}
+
+#[tokio::test]
+#[ignore = "requires installed local harnesses, Gemma and the Windows sandbox launcher"]
+async fn gemma_local_permissions() {
+    let model = std::env::var("THINGMAKER_TEST_AGENT_MODEL")
+        .unwrap_or_else(|_| "@agent/@opencode/gemma4:12b".into());
+    for access in [LocalAccess::User, LocalAccess::Sandbox] {
+        check_access(&model, access).await;
+    }
+}
+
+async fn check_access(model: &str, access: LocalAccess) {
     use serde_json::{Value, json};
     use std::sync::{
         Arc,
@@ -10,7 +24,7 @@ async fn opencode_resumes_with_selected_resources() {
     };
     use thingmaker_supervisor::{
         acp::SessionUpdate,
-        integrations::member_resources::{ResourceSelection, apply_to_launch},
+        integrations::member_resources::ResourceSelection,
         supervisor::{SessionEvent, TurnEffect, TurnPhase},
     };
     let temp = tempfile::tempdir().unwrap();
@@ -78,69 +92,83 @@ async fn opencode_resumes_with_selected_resources() {
     let socket = DelegationSocket::bind(delegation.clone(), socket_path(temp.path())).unwrap();
     assert!(state.delegation.set(delegation).is_ok());
     assert!(state.delegation_socket.set(socket).is_ok());
-    let mut record = state
+    let record = state
         .with_storage(|s| s.workspace_upsert(root.to_str().unwrap(), "probe", "probe"))
         .unwrap();
-    record.trust_state = TrustState::TrustedLocal;
+    state
+        .with_storage(|s| {
+            s.setting_set(
+                thingmaker_supervisor::agents::local::WINDOW_SETTING,
+                "gemma4:12b",
+                &262144_u64,
+            )
+        })
+        .unwrap();
     let selection = ResourceSelection {
         skills: vec!["skill:agents-user:palette".into()],
         mcps: vec!["mcp:project:selected".into()],
     };
-    let model = "@agent/@opencode/gemma4:12b";
-    let memo = uuid::Uuid::new_v4().simple().to_string();
+    let verify_resources = model.contains("@opencode/");
+    let memo = format!("FARO-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let mut session = None;
     for resume in [false, true] {
-        let (mut target, launch) = build_launch(
+        let mode = match &session {
+            Some(id) => OpenRequestMode::Resume {
+                session_id: String::clone(id),
+            },
+            None => OpenRequestMode::New,
+        };
+        let opened = open_session(
+            OpenRequest {
+                workspace_id: record.id.clone(),
+                mode,
+                provider: Some(Provider::Local),
+                model: (!resume).then(|| model.into()),
+                reasoning_effort: None,
+                resources: (!resume).then(|| {
+                    if verify_resources {
+                        selection.clone()
+                    } else {
+                        ResourceSelection::default()
+                    }
+                }),
+                // On resume even a contradictory caller value must lose to the saved mode.
+                local_access: if !resume {
+                    access
+                } else if access == LocalAccess::Sandbox {
+                    LocalAccess::User
+                } else {
+                    LocalAccess::Sandbox
+                },
+                combo: None,
+                side_of: None,
+                fork_at: None,
+            },
             &state,
-            &record,
-            Provider::Local,
-            Some(model.into()),
-            None,
-            session.clone(),
-            SessionId::reserve(),
         )
+        .await
         .unwrap();
-        target.executable = std::env::var_os("THINGMAKER_WEB_TEST_DESKTOP")
-            .expect("desktop executable")
-            .into();
-        let resources = crate::commands::member_resources::resolve_for(
-            &state,
-            &root,
-            Provider::Local,
-            Some(model),
-            Some(&selection),
-        )
-        .unwrap()
-        .unwrap();
-        let program = program_of(&target, &launch);
-        let mut config = SessionActorConfig::new(target, launch);
-        config.environment = launch_environment(&state).with_program_dir(&program);
-        let key = config.launch.session_id();
-        let mut launch = config.launch.clone();
-        crate::commands::delegation::prepare_orchestrator(
-            &state,
-            &key,
-            root.clone(),
-            &Combo::default(),
-            &mut launch,
-            &mut config,
+        assert_eq!(opened.snapshot.local_access, Some(access));
+        eprintln!(
+            "{model}: {} with {access:?} access",
+            if resume { "resumed" } else { "started" }
         );
-        config.resource_files = apply_to_launch(resources, &mut launch).unwrap();
-        config.launch = launch;
-        assert_eq!(config.mcp_servers[0]["name"], "team");
-        crate::commands::local_mcp::prepare(&state, &mut config)
-            .await
-            .unwrap();
-        let actor = SessionActor::open(config).await.unwrap();
-        let id = actor.snapshot().await.unwrap().agent_session_id.unwrap();
+        let actor = state.actor(&opened.handle.id).unwrap();
+        let id = opened.snapshot.agent_session_id.unwrap();
         if resume {
             assert_eq!(session.as_ref(), Some(&id));
+            let history = actor.history(0, 1000).await.unwrap();
+            assert!(history.iter().any(|e| matches!(&e.payload, SessionEvent::Update(SessionUpdate::UserMessage(message)) if serde_json::to_string(message).unwrap().contains(&memo))), "original message missing from replay");
         }
         let mut events = actor.subscribe();
-        let prompt = if resume {
+        let prompt = if resume && !verify_resources {
+            "Give the exact verification code beginning with FARO from my previous user message. Reply only with that code.".into()
+        } else if resume {
             "Recall my memo from our previous turn, read the selected palette skill file for the palette token and call selected_stamp for the stamp token. Return all three values.".into()
         } else {
-            format!("Remember this memo for the next turn: {memo}. Reply only OK.")
+            format!(
+                "My verification code is {memo}. Remember it for my next turn and repeat it now."
+            )
         };
         actor.submit_text("probe", &prompt).await.unwrap();
         let mut answer = String::new();
@@ -161,10 +189,15 @@ async fn opencode_resumes_with_selected_resources() {
         })
         .await
         .unwrap();
+        crate::commands::delegation::release(&state, &opened.handle.id).await;
         actor.stop().await.unwrap();
+        state.remove_actor(&opened.handle.id);
         assert!(transcript_exists(&state, Provider::Local, &root, &id));
         session = Some(id);
         if resume {
+            assert!(answer.contains(&memo), "lost conversation: {answer}");
+        }
+        if resume && verify_resources {
             assert!(
                 calls.load(Ordering::SeqCst) > 0,
                 "selected MCP was called: {answer}"

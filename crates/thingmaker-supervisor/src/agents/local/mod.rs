@@ -21,6 +21,24 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// OS permissions of a local agent. Missing settings from earlier releases stay sandboxed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAccess {
+    #[default]
+    Sandbox,
+    User,
+}
+
+impl LocalAccess {
+    pub fn home(self, data_dir: &Path) -> PathBuf {
+        match self {
+            Self::Sandbox => local_home(data_dir),
+            Self::User => data_dir.join("local-models-user"),
+        }
+    }
+}
+
 /// How a local model runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

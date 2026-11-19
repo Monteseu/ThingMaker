@@ -73,7 +73,11 @@ pub fn environment(local: &LocalTarget, options: &ClaudeLaunchOptions) -> Vec<(S
     let model = format!("ollama/{}", local.served);
     let prompt = options.append_system_prompt.as_deref().unwrap_or("");
     let readonly = options.permission_mode == PermissionStance::ReadOnly;
-    let mut permission = json!({"webfetch":"deny","websearch":"deny","task":"deny","skill":"deny"});
+    let mut permission = json!({"task":"deny","skill":"deny"});
+    if options.local_access == super::LocalAccess::Sandbox {
+        permission["webfetch"] = json!("deny");
+        permission["websearch"] = json!("deny");
+    }
     if readonly {
         permission["edit"] = json!("deny");
         permission["bash"] = json!("deny");
@@ -157,10 +161,10 @@ fn installed_version(binary: &Path) -> Result<String, String> {
         .ok_or_else(|| "Invalid OpenCode version".into())
 }
 
-pub fn agent_binary() -> Result<PathBuf, String> {
+pub fn agent_binary(_access: super::LocalAccess) -> Result<PathBuf, String> {
     let binary = binary()?;
     #[cfg(windows)]
-    if installed_version(&binary)? == "1.18.19" {
+    if _access == super::LocalAccess::Sandbox && installed_version(&binary)? == "1.18.19" {
         return Err("OpenCode 1.18.19 stalls inside Windows private mode. Update OpenCode in Providers > Local Models. Gemma has been verified with 1.19.6.".into());
     }
     Ok(binary)

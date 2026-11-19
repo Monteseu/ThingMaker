@@ -5,6 +5,7 @@
  * There is no generic invoke passthrough: the renderer can only call the
  * commands enumerated in `@thingmaker/contracts`.
  */
+import type { LocalAccess } from "@thingmaker/contracts";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   COMMANDS,
@@ -162,6 +163,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 }
 
 export type OpenRequest = {
+  localAccess?: LocalAccess;
   resources?: MemberResourceSelection;
   workspaceId: string;
   mode: { mode: "new" } | { mode: "resume"; session_id: string } | { mode: "fork"; session_id: string };
@@ -277,7 +279,7 @@ export const api = {
   skillRemove: (scope: SkillScope, workspaceId: string | null, directoryName: string, keepBackup: boolean) =>
     call<RemovedSkill>(COMMANDS.skillRemove, { request: { scope, workspaceId, directoryName, keepBackup } }),
   mcpOverview: (workspaceId: string | null) => call<McpOverview>(COMMANDS.mcpOverview, { workspaceId }),
-  memberResources: (workspaceId: string | null, provider: Provider | "opencode", local = false) => call<MemberResourceCatalog>(COMMANDS.memberResources, { workspaceId, provider, local }),
+  memberResources: (workspaceId: string | null, provider: Provider | "opencode", local = false, localAccess?: LocalAccess) => call<MemberResourceCatalog>(COMMANDS.memberResources, { workspaceId, provider, local, ...(localAccess ? { localAccess } : {}) }),
   mcpCatalog: () => call<McpCatalogEntry[]>(COMMANDS.mcpCatalog),
   mcpParse: (text: string, name?: string) => call<McpServerSpec[]>(COMMANDS.mcpParse, { request: { text, name: name ?? null } }),
   mcpInstall: (workspaceId: string | null, spec: McpServerSpec, providers: Provider[], scope: McpScope) =>

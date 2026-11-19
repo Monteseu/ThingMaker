@@ -16,8 +16,9 @@ import { ProviderMark } from "./ProviderMark";
 import { relative, RowMenu, type Row } from "./Sidebar";
 import { IconArrowUp, IconBranch, IconCheck, IconChevron, IconDots } from "./icons";
 import { t } from "../i18n";
+import { LocalAccessPicker } from "./LocalBadge";
 import { MemberResources } from "./MemberResources";
-import type { MemberResourceSelection } from "@thingmaker/contracts";
+import type { LocalAccess, MemberResourceSelection } from "@thingmaker/contracts";
 import { localKindLabel } from "../localModels";
 
 /** How many sessions the home lists before "Show all". */
@@ -190,18 +191,23 @@ export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted 
   const chosen = provider ?? startingProvider(providers);
   const selectedModel = model ?? defaults[chosen]?.model;
   const localAgent = !preset && chosen === "local" && selectedModel?.startsWith("@agent/");
+  const [localAccess, setLocalAccess] = useState<LocalAccess>("sandbox");
+  const showAccess = preset ? preset.orchestrator.provider === "local" && preset.orchestrator.model?.startsWith("@agent/") : localAgent;
   const [resources, setResources] = useState<MemberResourceSelection>();
   const ready = (candidate: Provider) => !!providers?.find((entry) => entry.provider === candidate)?.resolved;
 
   useEffect(() => {
     input.current?.focus();
+    setLocalAccess("sandbox");
   }, [workspaceId]);
 
   const start = () => {
     if (!trusted) return;
     const message = text.trim() ? text : undefined;
-    if (preset) void openSessionWithPreset(workspaceId, preset, message);
-    else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(localAgent && resources ? { resources } : {}) });
+    const access = showAccess && localAccess === "user" ? "user" : undefined;
+    if (preset) void openSessionWithPreset(workspaceId, preset, message, access);
+    else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(access ? { localAccess: access } : {}), ...(localAgent && resources ? { resources } : {}) });
+    setLocalAccess("sandbox");
     setText("");
     onStarted?.();
   };
@@ -227,8 +233,9 @@ export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted 
         rows={2}
         value={text}
       />
+      {showAccess && <LocalAccessPicker value={localAccess} onChange={setLocalAccess} />}
       {localAgent && selectedModel && <details><summary>{t("Skills and connections")}</summary>
-        <MemberResources initialWorkspace={workspaceId} worker={{ name, provider: "local", model: selectedModel, capabilities: [], ...(resources ? { resources } : {}) }} onChange={(worker) => { setModel(worker.model ?? null); setResources(worker.resources); }} />
+        <MemberResources localAccess={localAccess} initialWorkspace={workspaceId} worker={{ name, provider: "local", model: selectedModel, capabilities: [], ...(resources ? { resources } : {}) }} onChange={(worker) => { setModel(worker.model ?? null); setResources(worker.resources); }} />
       </details>}
       <div className="home-start-bar">
         {preset ? (
@@ -240,13 +247,14 @@ export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted 
           <ModelChoice
             model={model ?? defaults[chosen]?.model ?? (chosen === "claude" ? "opus" : null)}
             onPick={(nextProvider, nextModel) => {
+              setLocalAccess("sandbox");
               setProvider(nextProvider);
               setModel(nextModel);
             }}
             provider={chosen}
           />
         )}
-        <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={setPreset} preset={preset} presets={presets} />
+        <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={next => { setLocalAccess("sandbox"); setPreset(next); }} preset={preset} presets={presets} />
         <button aria-label={t("Start session")} className="send-button send-round home-start-send" disabled={!canStart} onClick={start} title={t("Start session")} type="button">
           <IconArrowUp size={14} />
         </button>

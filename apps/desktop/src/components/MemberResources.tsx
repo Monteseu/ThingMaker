@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { localAgentHarness, localModelId, parseLocalModel } from "@thingmaker/contracts";
-import type { MemberResourceCatalog, MemberResourceSelection, WorkerSlot } from "@thingmaker/contracts";
+import type { LocalAccess, MemberResourceCatalog, MemberResourceSelection, WorkerSlot } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import { t } from "../i18n";
@@ -9,7 +9,7 @@ import { Segmented } from "./settings/controls";
 
 /** The workspace is a preview: saved references resolve against the actual
  * job workspace at launch. Selecting a group is a snapshot, never a wildcard. */
-export function MemberResources({ worker, onChange, initialWorkspace = "" }: { initialWorkspace?: string; worker: WorkerSlot; onChange: (worker: WorkerSlot) => void }) {
+export function MemberResources({ worker, onChange, initialWorkspace = "", localAccess }: { localAccess?: LocalAccess; initialWorkspace?: string; worker: WorkerSlot; onChange: (worker: WorkerSlot) => void }) {
   const workspaces = useStore((s) => s.workspaces);
   const account = useStore((s) => `${s.accounts.claude?.find((entry) => entry.active)?.id ?? ""}:${s.accounts.codex?.find((entry) => entry.active)?.id ?? ""}`);
   const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
@@ -28,13 +28,13 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
     let cancelled = false;
     setCatalog(null);
     setError(null);
-    const preview = localHarness ? api.memberResources(workspaceId || null, harness, true) : api.memberResources(workspaceId || null, harness);
+    const preview = localHarness ? api.memberResources(workspaceId || null, harness, true, localAccess ?? "sandbox") : api.memberResources(workspaceId || null, harness);
     void preview.then(
       (value) => { if (!cancelled) setCatalog(value); },
       (failure: unknown) => { if (!cancelled) setError(typeof failure === "object" && failure !== null && "message" in failure ? String(failure.message) : String(failure)); },
     );
     return () => { cancelled = true; };
-  }, [workspaceId, refresh, supported, custom, account, harness, localHarness]);
+  }, [workspaceId, refresh, supported, custom, account, harness, localHarness, localAccess]);
 
   if (!supported && !custom) return null;
   const inherit = () => {

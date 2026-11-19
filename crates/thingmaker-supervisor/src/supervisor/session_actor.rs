@@ -272,6 +272,8 @@ pub struct Snapshot {
     /// Which provider this attachment runs on. The renderer reads it to know
     /// which account a turn is charged to and which transcript to look in.
     pub provider: Provider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_access: Option<crate::agents::local::LocalAccess>,
     /// The agent's own id for the session, once `session/new` has answered.
     pub agent_session_id: Option<String>,
     pub process: ProcessState,
@@ -1820,6 +1822,7 @@ impl ActorState {
         Snapshot {
             handle: self.handle.clone(),
             provider: self.launch.provider(),
+            local_access: self.launch.local_access(),
             agent_session_id: self.agent_session_id.clone(),
             process: self.process,
             attachment: self.attachment,

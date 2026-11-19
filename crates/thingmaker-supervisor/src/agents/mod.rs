@@ -134,6 +134,14 @@ impl AgentLaunch {
         }
     }
 
+    pub fn local_access(&self) -> Option<local::LocalAccess> {
+        match self {
+            Self::Claude(o) if o.local.as_ref().is_some_and(|l| l.kind == local::LocalKind::Agent) => Some(o.local_access),
+            Self::Codex(o) if o.local => Some(o.local_access),
+            _ => None,
+        }
+    }
+
     pub fn root(&self) -> &Path {
         match self {
             Self::Claude(options) => &options.root,
@@ -190,7 +198,7 @@ impl AgentLaunch {
         match self {
             Self::Claude(options) if options.opencode => if options.permission_mode == PermissionStance::ReadOnly { "plan" } else { "build" },
             Self::Claude(options) => claude::launch::mode_id(options.permission_mode),
-            Self::Codex(options) => codex::launch::sandbox_mode(options.permission_mode),
+            Self::Codex(options) => options.execution_mode(options.permission_mode),
             Self::Gemini(options) => gemini::launch::mode_id(options.permission_mode),
         }
     }
