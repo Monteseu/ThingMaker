@@ -3,7 +3,7 @@
  * in a chat, a way on to an agent on the same model.
  */
 import type { LocalAccess } from "@thingmaker/contracts";
-import { asConfigOptions, localModelId } from "@thingmaker/contracts";
+import { asConfigOptions, isLocalImageModel, localModelId } from "@thingmaker/contracts";
 import { MemberResources } from "./MemberResources";
 import { api } from "../ipc";
 import { useStore } from "../store";
@@ -34,13 +34,16 @@ export function PendingLocalResources({ sessionId }: { sessionId: string }) {
 
 export function LocalBadge({ sessionId, localChat, configOptions }: { sessionId: string; localChat: boolean; configOptions: unknown }) {
   const userAccess = useStore(s => s.sessions[sessionId]?.snapshot.localAccess === "user");
+  const webAvailable = useStore((s) => s.sessions[sessionId]?.snapshot.webAvailable);
+  const image = useStore((s) => isLocalImageModel(s.sessions[sessionId]?.localSetup?.model));
   const catalog = useStore((s) => s.providerModels.local);
   const pending = useStore((s) => s.pendingProvider[sessionId]);
   const setPending = useStore((s) => s.setPendingProvider);
   const current = asConfigOptions(configOptions).find((option) => option.configId === "model")?.currentValue;
   const name = typeof current === "string" ? current : "";
-  const agent = localModelId("agent", name);
-  const canBeAgent = localChat && name !== "" && (catalog ?? []).some((model) => model.id === agent);
+  const agent = [localModelId("agent", name), localModelId("agent", name, "codex")]
+    .find((id) => catalog?.some((model) => model.id === id));
+  const canBeAgent = localChat && !image && name !== "" && agent !== undefined;
 
   const toAgent = async () => {
     const confirmed = await api.confirmDialog({
@@ -49,13 +52,13 @@ export function LocalBadge({ sessionId, localChat, configOptions }: { sessionId:
       okLabel: t("Continue as an agent"),
       cancelLabel: t("Stay in the chat"),
     });
-    if (confirmed) setPending(sessionId, { provider: "local", model: agent });
+    if (confirmed && agent) setPending(sessionId, { provider: "local", model: agent });
   };
 
   return (
     <>
-      <span className="chip small chip-private" title={localChat ? t("This chat only talks to Ollama on this computer") : userAccess ? t("This agent can access files and the network with your user account.") : t("The model runs on this computer. ThingMaker Web handles web requests when included in the agent’s resources.")}>
-        {localChat ? t("Private · on this computer · free") : userAccess ? t("Local · user permissions · free") : t("Local · sandboxed · free")}
+      <span className="chip small chip-private" title={image ? t("Makes pictures on this computer. Nothing is sent anywhere.") : localChat ? t("This chat only talks to Ollama on this computer") : userAccess ? t("This agent can access files and the network with your user account.") : t("The model runs on this computer. ThingMaker Web handles web requests when included in the agent’s resources.")}>
+        {localChat ? t("Private · on this computer · free") : userAccess ? t("Local · user permissions · free") : webAvailable === false ? t("Private · on this computer · free") : t("Local · sandboxed · free")}
       </span>
       {canBeAgent && !pending && (
         <button className="button button-small" onClick={() => void toAgent()} title={t("Work on the code with this model, as an agent")} type="button">

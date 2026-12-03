@@ -1,11 +1,12 @@
+import { useVoiceInput } from "./VoiceInput";
 /**
  * A project's home: one box to start a session, the recent sessions under
  * it, and the rest (what agents read here, the workspace's details) folded
  * into rows that say what is inside before they are opened.
  */
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { PROVIDERS, PROVIDER_LABELS, parseLocalModel, type Provider, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
-import { startingProvider, useStore } from "../store";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { PROVIDERS, PROVIDER_LABELS, isLocalImageModel, parseLocalModel, type Provider, type ProviderModel, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
+import { projectTeamPreset, startingProvider, useStore } from "../store";
 import { api } from "../ipc";
 import { OutboxPanel } from "./OutboxPanel";
 import { BrowserLauncher } from "./WebView";
@@ -20,6 +21,12 @@ import { LocalAccessPicker } from "./LocalBadge";
 import { MemberResources } from "./MemberResources";
 import type { LocalAccess, MemberResourceSelection } from "@thingmaker/contracts";
 import { localKindLabel } from "../localModels";
+import { TemporaryChatButton, TemporaryChatNote } from "./TemporaryChat";
+import type { AttachmentSnapshot } from "@thingmaker/contracts";
+import { AttachmentChips } from "./AttachmentChips";
+import { useFileDrop } from "../fileDrop";
+
+const EMPTY_ATTACHMENTS: AttachmentSnapshot[] = [];
 
 /** How many sessions the home lists before "Show all". */
 const RECENT = 8;
@@ -63,6 +70,7 @@ export function WorkspaceView({ workspaceId }: { workspaceId: string }) {
   const records = useStore((s) => s.records[workspaceId]);
   const workspace = useStore((s) => s.workspaces.find((entry) => entry.id === workspaceId));
   const repo = useStore((s) => s.repoInfo[workspaceId]);
+  const quick = useStore((s) => s.quickChats.some((chat) => chat.workspaceId === workspaceId));
   const removeWorkspace = useStore((s) => s.removeWorkspace);
   const setError = useStore((s) => s.setError);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -85,6 +93,7 @@ export function WorkspaceView({ workspaceId }: { workspaceId: string }) {
   }
 
   const trusted = inspection.record.trustState === "trusted_local" && !inspection.trustStale;
+  if (quick) return <QuickChatHome trusted={trusted} workspaceId={workspaceId} />;
   const root = inspection.identity.canonicalRoot;
   const name = (workspace?.displayPath ?? root).split(/[\\/]/).filter(Boolean).pop() ?? root;
   const kind = inspection.isGitRepository ? (inspection.isUnityProject ? t("Git · Unity") : t("Git")) : inspection.isUnityProject ? t("Unity") : t("Folder");
@@ -170,12 +179,45 @@ export function WorkspaceView({ workspaceId }: { workspaceId: string }) {
  * or a team, are chips as in a session; what is written goes out as soon as
  * the agent is ready.
  */
+/** A quick chat before its first message: a question and the composer. */
+function QuickChatHome({ workspaceId, trusted }: { workspaceId: string; trusted: boolean }) {
+  return (
+    <div className="panel quick-home">
+      <div className="quick-home-body">
+        <h1>{t("What's on your mind?")}</h1>
+        <p className="muted">{t("A quick chat outside any project. It gets an empty folder of its own.")}</p>
+      </div>
+      <div className="quick-home-composer">
+        <TemporaryChatNote workspaceId={workspaceId} />
+        <StartBox name={t("this chat")} placeholder={t("Ask anything")} quick trusted={trusted} workspaceId={workspaceId} />
+      </div>
+    </div>
+  );
+}
+
 /**
  * The project's composer: a prompt, a provider and model or a team, and send.
  * The first-run guide uses it too, starting on the team it picked and told
  * when a session starts.
  */
-export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted }: { workspaceId: string; name: string; trusted: boolean; initialPreset?: TeamPreset | null; onStarted?: () => void }) {
+export function StartBox({
+  workspaceId,
+  name,
+  trusted,
+  initialPreset,
+  onStarted,
+  placeholder,
+  quick,
+}: {
+  workspaceId: string;
+  name: string;
+  trusted: boolean;
+  initialPreset?: TeamPreset | null;
+  onStarted?: () => void;
+  placeholder?: string;
+  /** A quick chat: no team choice, and the Temporary switch in the bar. */
+  quick?: boolean;
+}) {
   const providers = useStore((s) => s.providers);
   const presets = useStore((s) => s.teamPresets);
   const defaults = useStore((s) => s.sessionDefaults);
@@ -186,15 +228,33 @@ export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted 
   const [text, setText] = useState("");
   const [provider, setProvider] = useState<Provider | null>(null);
   const [model, setModel] = useState<string | null>(null);
-  const [preset, setPreset] = useState<TeamPreset | null>(initialPreset ?? null);
+  const projectPreset = useStore((s) => quick ? undefined : projectTeamPreset(s, workspaceId));
+  const [presetChoice, setPresetChoice] = useState<TeamPreset | null>();
+  const defaultPreset = initialPreset === undefined ? projectPreset ?? null : initialPreset;
+  const preset = presetChoice === undefined ? defaultPreset : presetChoice;
   const input = useRef<HTMLTextAreaElement>(null);
   const chosen = provider ?? startingProvider(providers);
   const selectedModel = model ?? defaults[chosen]?.model;
   const localAgent = !preset && chosen === "local" && selectedModel?.startsWith("@agent/");
   const [localAccess, setLocalAccess] = useState<LocalAccess>("sandbox");
   const showAccess = preset ? preset.orchestrator.provider === "local" && preset.orchestrator.model?.startsWith("@agent/") : localAgent;
+  // Claude Code and Codex sessions choose their skills and connections too
+  // (Local images among them); a team's lead has its own in the team.
+  const cloudAgent = !preset && (chosen === "claude" || chosen === "codex");
   const [resources, setResources] = useState<MemberResourceSelection>();
-  const ready = (candidate: Provider) => !!providers?.find((entry) => entry.provider === candidate)?.resolved;
+  // A selection belongs to one provider's resources.
+  useEffect(() => setResources(undefined), [chosen]);
+  const attachmentKey = `start:${workspaceId}`;
+  const attachments = useStore((state) => state.attachments[attachmentKey] ?? EMPTY_ATTACHMENTS);
+  const addAttachments = useStore((state) => state.addAttachments);
+  const removeAttachment = useStore((state) => state.removeAttachment);
+  const receiveAttachments = useCallback((files: AttachmentSnapshot[]) => addAttachments(attachmentKey, files), [attachmentKey, addAttachments]);
+  const fileDrop = useFileDrop(receiveAttachments, trusted);
+  const localModels = useStore((s) => s.providerModels.local);
+  // A local image model needs no Ollama: a session on one can start without it.
+  const ready = (candidate: Provider) =>
+    !!providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && isLocalImageModel(selectedModel) && !!localModels?.some((entry) => entry.id === selectedModel));
+  const voice = useVoiceInput({ target: workspaceId, draft: text, input, localOnly: (preset?.orchestrator.provider ?? chosen) === "local", onChange: setText, disabled: !trusted });
 
   useEffect(() => {
     input.current?.focus();
@@ -202,11 +262,15 @@ export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted 
   }, [workspaceId]);
 
   const start = () => {
-    if (!trusted) return;
+    if (!trusted || fileDrop.uploading) return;
     const message = text.trim() ? text : undefined;
     const access = showAccess && localAccess === "user" ? "user" : undefined;
-    if (preset) void openSessionWithPreset(workspaceId, preset, message, access);
-    else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(access ? { localAccess: access } : {}), ...(localAgent && resources ? { resources } : {}) });
+    if (preset) {
+      if (access) void openSessionWithPreset(workspaceId, preset, message, attachments.length ? attachments : undefined, access);
+      else if (attachments.length) void openSessionWithPreset(workspaceId, preset, message, attachments);
+      else void openSessionWithPreset(workspaceId, preset, message);
+    } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(access ? { localAccess: access } : {}), ...((localAgent || cloudAgent) && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
+    for (const file of attachments) removeAttachment(attachmentKey, file.id);
     setLocalAccess("sandbox");
     setText("");
     onStarted?.();
@@ -218,25 +282,30 @@ export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted 
     start();
   };
   const presetReady = !preset || ready(preset.orchestrator.provider);
-  const canStart = trusted && (preset ? presetReady : ready(chosen));
+  const canStart = trusted && !fileDrop.uploading && (preset ? presetReady : ready(chosen));
 
   return (
-    <div className="home-start">
+    <div className={`home-start${fileDrop.dropping ? " drop-target" : ""}`} {...fileDrop.handlers}>
+      <AttachmentChips files={attachments} onRemove={(id) => removeAttachment(attachmentKey, id)} />
+      {fileDrop.uploading && <span className="small muted" role="status">{t("Reading files…")}</span>}
+      {fileDrop.dropping && <span className="small" role="status">{t("Drop files to attach them")}</span>}
       <textarea
         aria-label={t("Prompt")}
         className="home-start-input"
         disabled={!trusted}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={onKeyDown}
-        placeholder={trusted ? t("What do you want to work on in {name}?", { name }) : t("Trust this workspace to start sessions here")}
+        onPaste={fileDrop.onPaste}
+        placeholder={placeholder ?? (trusted ? t("What do you want to work on in {name}?", { name }) : t("Trust this workspace to start sessions here"))}
         ref={input}
         rows={2}
         value={text}
       />
       {showAccess && <LocalAccessPicker value={localAccess} onChange={setLocalAccess} />}
-      {localAgent && selectedModel && <details><summary>{t("Skills and connections")}</summary>
-        <MemberResources localAccess={localAccess} initialWorkspace={workspaceId} worker={{ name, provider: "local", model: selectedModel, capabilities: [], ...(resources ? { resources } : {}) }} onChange={(worker) => { setModel(worker.model ?? null); setResources(worker.resources); }} />
+      {((localAgent && selectedModel) || cloudAgent) && <details><summary>{t("Skills and connections")}</summary>
+        <MemberResources {...(localAgent ? { localAccess } : {})} initialWorkspace={workspaceId} worker={{ name, provider: localAgent ? "local" : chosen, capabilities: [], ...(selectedModel ? { model: selectedModel } : {}), ...(resources ? { resources } : {}) }} onChange={(worker) => { if (localAgent) setModel(worker.model ?? null); setResources(worker.resources); }} />
       </details>}
+      {voice.panel}
       <div className="home-start-bar">
         {preset ? (
           <span className="model-chip home-chip-static" title={t("The team decides who leads")}>
@@ -254,7 +323,9 @@ export function StartBox({ workspaceId, name, trusted, initialPreset, onStarted 
             provider={chosen}
           />
         )}
-        <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={next => { setLocalAccess("sandbox"); setPreset(next); }} preset={preset} presets={presets} />
+        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={(next) => { setLocalAccess("sandbox"); setPresetChoice(next); }} preset={preset} presets={presets} />}
+        {quick && <TemporaryChatButton workspaceId={workspaceId} />}
+        {voice.mic}
         <button aria-label={t("Start session")} className="send-button send-round home-start-send" disabled={!canStart} onClick={start} title={t("Start session")} type="button">
           <IconArrowUp size={14} />
         </button>
@@ -271,7 +342,8 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
   const [browsing, setBrowsing] = useState<Provider>(provider);
   const close = useMemo(() => () => setOpen(false), []);
   const root = useDismiss(open, close);
-  const available = PROVIDERS.filter((candidate) => providers?.find((entry) => entry.provider === candidate)?.resolved);
+  // Local image models run without Ollama, so Local Models is offered when one is installed.
+  const available = PROVIDERS.filter((candidate) => providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && catalog.local?.some((entry) => isLocalImageModel(entry.id))));
   const name = (model && catalog[provider]?.find((entry) => entry.id === model)?.name) ?? (model === "opus" ? "Opus" : model) ?? t("Default model");
   const label = (candidate: Provider, id: string | null, name: string) =>
     candidate === "local" ? `${name} · ${localKindLabel(parseLocalModel(id ?? undefined).kind)}` : name;
@@ -279,6 +351,25 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
   useEffect(() => {
     if (open) void loadProviderModels(browsing);
   }, [open, browsing, loadProviderModels]);
+  useEffect(() => {
+    if (open) void loadProviderModels("local");
+  }, [open, loadProviderModels]);
+  const item = (candidate: Provider, entry: ProviderModel) => (
+    <button
+      aria-checked={candidate === provider && entry.id === model}
+      className="context-item context-item-row"
+      key={entry.id}
+      onClick={() => {
+        onPick(candidate, entry.id);
+        setOpen(false);
+      }}
+      role="menuitemradio"
+      type="button"
+    >
+      {candidate === provider && entry.id === model ? <IconCheck size={12} /> : <span className="home-choice-slot" />}
+      {label(candidate, entry.id, entry.name)}
+    </button>
+  );
 
   return (
     <div className="model-menu-anchor" ref={root}>
@@ -309,22 +400,14 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
               </button>
               {browsing === candidate && (
                 <div className="home-choice-models">
-                  {(catalog[candidate] ?? []).map((entry) => (
-                    <button
-                      aria-checked={candidate === provider && entry.id === model}
-                      className="context-item context-item-row"
-                      key={entry.id}
-                      onClick={() => {
-                        onPick(candidate, entry.id);
-                        setOpen(false);
-                      }}
-                      role="menuitemradio"
-                      type="button"
-                    >
-                      {candidate === provider && entry.id === model ? <IconCheck size={12} /> : <span className="home-choice-slot" />}
-                      {label(candidate, entry.id, entry.name)}
-                    </button>
-                  ))}
+                  {(catalog[candidate] ?? []).filter((entry) => !isLocalImageModel(entry.id)).map((entry) => item(candidate, entry))}
+                  {/* Local image models are a group of their own: a session on one makes pictures. */}
+                  {candidate === "local" && catalog.local?.some((entry) => isLocalImageModel(entry.id)) && (
+                    <>
+                      <span className="home-choice-label">{localKindLabel("image")}</span>
+                      {catalog.local.filter((entry) => isLocalImageModel(entry.id)).map((entry) => item(candidate, entry))}
+                    </>
+                  )}
                   {!catalog[candidate] && <span className="small muted home-choice-loading">{t("Loading models…")}</span>}
                 </div>
               )}

@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { IS_REMOTE } from "../remote/mode";
 import { PhoneAppSettings } from "../remote/PhoneAppSettings";
-import type { Provider } from "@thingmaker/contracts";
+import type { Provider, QuickChat } from "@thingmaker/contracts";
 import { PROVIDERS, PROVIDER_LABELS } from "@thingmaker/contracts";
-import { useStore, sessionTitle, basenameOf as basename } from "../store";
+import { useStore, sessionTitle, basenameOf as basename, isWorkerIn } from "../store";
 import { api } from "../ipc";
 import { ProviderBadge } from "./ProviderMark";
 import { NavArrows } from "./TopBar";
@@ -23,7 +23,10 @@ import {
   IconPinFilled,
   IconPlus,
   IconRefresh,
+  IconQuickChat,
+  IconHome,
   IconSidebar,
+  IconTemporaryChat,
   IconX,
 } from "./icons";
 
@@ -71,6 +74,7 @@ export type Row = {
   running: boolean;
   exited: boolean;
   updated: string | undefined;
+  createdAt?: number;
   trusted: boolean;
   pinned: boolean;
   archived: boolean;
@@ -80,6 +84,23 @@ export type Row = {
   /** A fork: a nested session of its own, not a worker. */
   fork: boolean;
 };
+
+type SessionMenuTarget = {
+  row: Row;
+  at: { x: number; y: number };
+  trigger: HTMLButtonElement | null;
+};
+
+function sessionOrderKey(row: Row): string | null {
+  return row.id === null ? null : JSON.stringify([row.workspaceId, row.id]);
+}
+
+function orderSessionRows(rows: Row[], stored: unknown, newestFirst = false): Row[] {
+  if (!Array.isArray(stored) || stored.length === 0) return rows;
+  const positions = new Map(stored.map((key, index) => [key, index]));
+  const position = (row: Row) => positions.get(sessionOrderKey(row)) ?? (newestFirst ? -1 : stored.length);
+  return [...rows].sort((a, b) => position(a) - position(b));
+}
 
 /** Siblings without a wrapper element: rows stay direct children of the list. */
 function SessionGroup({ children }: { children: ReactNode }) {
@@ -113,12 +134,13 @@ function SessionRow({
 }: {
   row: Row;
   showProject?: boolean;
-  onMenu: (row: Row, at: { x: number; y: number }) => void;
+  onMenu: (target: SessionMenuTarget) => void;
   renaming: boolean;
   onRename: (title: string | null) => void;
   /** How deep it is nested: under a session, a fork of a fork, … */
   depth?: number;
 }) {
+  const temporary = useStore((s) => s.quickChats.some((chat) => chat.workspaceId === row.workspaceId && chat.temporary));
   const view = useStore((s) => s.view);
   const selectSession = useStore((s) => s.selectSession);
   const openSession = useStore((s) => s.openSession);
@@ -178,14 +200,26 @@ function SessionRow({
       className={`session-li ${row.archived ? "archived" : ""} ${depth > 0 ? (row.fork ? "session-nested" : "session-worker") : ""}`}
       style={depth > 0 ? { marginLeft: 14 * depth } : undefined}
       onContextMenu={(event) => {
-      event.preventDefault();
-      onMenu(row, { x: event.clientX, y: event.clientY });
-    }}>
+        event.preventDefault();
+        onMenu({
+          row,
+          at: { x: event.clientX, y: event.clientY },
+          trigger: event.currentTarget.querySelector(".row-action[aria-haspopup]"),
+        });
+      }}
+    >
       <button
         aria-current={active ? "page" : undefined}
         className={`session-row ${row.liveId ? "" : "stored"} ${active ? "selected" : ""}`}
         disabled={!row.liveId && !row.trusted}
         onClick={open}
+        onKeyDown={(event) => {
+          if (!row.id || (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10"))) return;
+          event.preventDefault();
+          const trigger = event.currentTarget;
+          const { left, bottom } = trigger.getBoundingClientRect();
+          onMenu({ row, at: { x: left, y: bottom }, trigger });
+        }}
         // The row's room goes to the title; when it was last active shows on hover.
         title={[
           row.label,
@@ -201,6 +235,11 @@ function SessionRow({
         </span>
         <span className="session-label">
           <span className="sidebar-title">{row.label}</span>
+          {temporary && (
+            <span className="quick-temporary-mark" title={t("Temporary chat: deleted when ThingMaker quits")}>
+              <IconTemporaryChat size={13} />
+            </span>
+          )}
           {showProject && <span className="session-project">{row.project}</span>}
         </span>
       </button>
@@ -222,8 +261,9 @@ function SessionRow({
           className="icon-button icon-button-xs row-action"
           disabled={row.id === null}
           onClick={(event) => {
-            const box = event.currentTarget.getBoundingClientRect();
-            onMenu(row, { x: box.right, y: box.bottom });
+            const trigger = event.currentTarget;
+            const { right, bottom } = trigger.getBoundingClientRect();
+            onMenu({ row, at: { x: right, y: bottom }, trigger });
           }}
           title={t("Rename, pin, open folder")}
           type="button"
@@ -237,17 +277,38 @@ function SessionRow({
 
 /** Right-click (or the ⋯ action) menu for one session row. */
 /** A project's right-click menu. */
-function ProjectMenu({ workspaceId, at, onClose, onWipe, onRemove, onRenameFolder }: { workspaceId: string; at: { x: number; y: number }; onClose: () => void; onWipe: () => void; onRemove: () => void; onRenameFolder: () => void }) {
+function ProjectMenu({ workspaceId, at, trigger, onClose, onWipe, onRemove, onRenameFolder, onMoveUp, onMoveDown, newestFirst, togglePlacement }: {
+  workspaceId: string;
+  at: { x: number; y: number };
+  trigger: HTMLButtonElement | null;
+  onClose: () => void;
+  onWipe: () => void;
+  onRemove: () => void;
+  onRenameFolder: () => void;
+  onMoveUp: (() => void) | undefined;
+  onMoveDown: (() => void) | undefined;
+  newestFirst: boolean;
+  togglePlacement: () => void;
+}) {
   const root = useStore((s) => s.workspaces.find((workspace) => workspace.id === workspaceId)?.canonicalRoot);
   const setError = useStore((s) => s.setError);
   const menu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = menu.current;
+    if (!element) return;
+    element.style.left = `${Math.max(0, Math.min(at.x, window.innerWidth - element.offsetWidth))}px`;
+    element.style.top = `${Math.max(0, Math.min(at.y, window.innerHeight - element.offsetHeight))}px`;
+  }, [at, root, onMoveUp, onMoveDown]);
   useEffect(() => {
-    menu.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    menu.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus();
     const onDown = (event: MouseEvent) => {
       if (!menu.current?.contains(event.target as Node)) onClose();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        onClose();
+        trigger?.focus();
+      }
     };
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey);
@@ -255,13 +316,26 @@ function ProjectMenu({ workspaceId, at, onClose, onWipe, onRemove, onRenameFolde
       document.removeEventListener("mousedown", onDown, true);
       document.removeEventListener("keydown", onKey);
     };
-  }, [onClose]);
+  }, [onClose, trigger]);
   const act = (run: () => void) => () => {
     run();
     onClose();
   };
   return (
-    <div className="context-menu" ref={menu} role="menu" style={{ left: Math.min(at.x, window.innerWidth - 220), top: Math.min(at.y, window.innerHeight - 130) }}>
+    <div className="context-menu project-menu" ref={menu} role="menu">
+      {(onMoveUp || onMoveDown) && (
+        <>
+          <button className="context-item" disabled={!onMoveUp} onClick={onMoveUp && act(onMoveUp)} role="menuitem" type="button">
+            {t("Move up")}
+          </button>
+          <button className="context-item" disabled={!onMoveDown} onClick={onMoveDown && act(onMoveDown)} role="menuitem" type="button">
+            {t("Move down")}
+          </button>
+        </>
+      )}
+      <button aria-checked={newestFirst} className="context-item" onClick={act(togglePlacement)} role="menuitemcheckbox" type="button">
+        {newestFirst && "✓ "}{t("New sessions at the top")}
+      </button>
       {root && (
         <button className="context-item" onClick={act(() => void api.revealInFinder(root).catch(setError))} role="menuitem" type="button">
           {t("Open folder")}
@@ -280,7 +354,16 @@ function ProjectMenu({ workspaceId, at, onClose, onWipe, onRemove, onRenameFolde
   );
 }
 
-export function RowMenu({ row, at, onClose, onRename, parentLabel }: { row: Row; at: { x: number; y: number }; onClose: () => void; onRename?: () => void; parentLabel: string | null }) {
+export function RowMenu({ row, at, onClose, onRename, onMoveUp, onMoveDown, parentLabel, trigger }: {
+  row: Row;
+  at: { x: number; y: number };
+  onClose: () => void;
+  onRename?: () => void;
+  onMoveUp?: (() => void) | undefined;
+  onMoveDown?: (() => void) | undefined;
+  parentLabel: string | null;
+  trigger?: HTMLButtonElement | null;
+}) {
   const pinSession = useStore((s) => s.pinSession);
   const archiveSession = useStore((s) => s.archiveSession);
   const forkSession = useStore((s) => s.forkSession);
@@ -290,13 +373,23 @@ export function RowMenu({ row, at, onClose, onRename, parentLabel }: { row: Row;
   const running = useStore((s) => Boolean(row.liveId && s.sessions[row.liveId] && s.sessions[row.liveId]?.projection.process !== "exited"));
   const menu = useRef<HTMLDivElement>(null);
 
+  useLayoutEffect(() => {
+    const element = menu.current;
+    if (!element) return;
+    element.style.left = `${Math.max(0, Math.min(at.x, window.innerWidth - element.offsetWidth))}px`;
+    element.style.top = `${Math.max(0, Math.min(at.y, window.innerHeight - element.offsetHeight))}px`;
+  });
+
   useEffect(() => {
-    menu.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    menu.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus();
     const onDown = (event: MouseEvent) => {
       if (!menu.current?.contains(event.target as Node)) onClose();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        onClose();
+        trigger?.focus();
+      }
     };
     // Capture, so a click anywhere closes the menu before it activates a row.
     document.addEventListener("mousedown", onDown, true);
@@ -305,7 +398,7 @@ export function RowMenu({ row, at, onClose, onRename, parentLabel }: { row: Row;
       document.removeEventListener("mousedown", onDown, true);
       document.removeEventListener("keydown", onKey);
     };
-  }, [onClose]);
+  }, [at, onClose, trigger]);
 
   const act = (run: () => void) => () => {
     run();
@@ -314,15 +407,24 @@ export function RowMenu({ row, at, onClose, onRename, parentLabel }: { row: Row;
   // The folder the session works in.
   const root = useStore((s) => s.workspaces.find((workspace) => workspace.id === row.workspaceId)?.canonicalRoot);
   const setError = useStore((s) => s.setError);
+  const quick = useStore((s) => s.quickChats.find((chat) => chat.workspaceId === row.workspaceId));
 
   return (
     <div
-      className="context-menu"
+      className="context-menu session-menu"
       ref={menu}
       role="menu"
-      // Keep the menu on screen when the row is near the bottom edge.
-      style={{ left: Math.min(at.x, window.innerWidth - 200), top: Math.min(at.y, window.innerHeight - 170) }}
     >
+      {(onMoveUp || onMoveDown) && (
+        <>
+          <button className="context-item" disabled={!onMoveUp} onClick={onMoveUp && act(onMoveUp)} role="menuitem" type="button">
+            {t("Move up")}
+          </button>
+          <button className="context-item" disabled={!onMoveDown} onClick={onMoveDown && act(onMoveDown)} role="menuitem" type="button">
+            {t("Move down")}
+          </button>
+        </>
+      )}
       {onRename && (
         <button className="context-item" onClick={act(onRename)} role="menuitem" type="button">
           {t("Rename…")}
@@ -339,7 +441,7 @@ export function RowMenu({ row, at, onClose, onRename, parentLabel }: { row: Row;
           {t("Fork")}
         </button>
       )}
-      {row.id && (
+      {row.id && !quick && (
         <button
           className="context-item"
           onClick={act(() => row.id && void forkSession({ workspaceId: row.workspaceId, agentSessionId: row.id, provider: row.provider, ...(row.liveId ? { key: row.liveId } : {}) }, undefined, { worktree: true }))}
@@ -384,6 +486,69 @@ export function RowMenu({ row, at, onClose, onRename, parentLabel }: { row: Row;
           {t("Copy session id")}
         </button>
       )}
+      {quick && !IS_REMOTE && <QuickChatItems onDone={onClose} quick={quick} />}
+    </div>
+  );
+}
+
+/** A quick chat's own items: Temporary, and Delete. */
+function QuickChatItems({ quick, onDone }: { quick: QuickChat; onDone: () => void }) {
+  const setQuickChatTemporary = useStore((s) => s.setQuickChatTemporary);
+  const deleteQuickChat = useStore((s) => s.deleteQuickChat);
+  return (
+    <>
+      <div className="context-sep" role="separator" />
+      <button
+        aria-checked={quick.temporary}
+        className="context-item"
+        onClick={() => {
+          onDone();
+          void setQuickChatTemporary(quick.workspaceId, !quick.temporary);
+        }}
+        role="menuitemcheckbox"
+        title={t("A temporary chat is deleted, with its folder, when ThingMaker quits.")}
+        type="button"
+      >
+        {quick.temporary ? t("Keep this chat") : t("Make temporary")}
+      </button>
+      <button
+        className="context-item context-danger"
+        onClick={() => {
+          onDone();
+          void deleteQuickChat(quick.workspaceId);
+        }}
+        role="menuitem"
+        type="button"
+      >
+        {t("Delete chat…")}
+      </button>
+    </>
+  );
+}
+
+/** The right-click menu of a quick chat that has no conversation yet. */
+function QuickChatMenu({ workspaceId, at, onClose }: { workspaceId: string; at: { x: number; y: number }; onClose: () => void }) {
+  const quick = useStore((s) => s.quickChats.find((chat) => chat.workspaceId === workspaceId));
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    menu.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    const onDown = (event: MouseEvent) => {
+      if (!menu.current?.contains(event.target as Node)) onClose();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("mousedown", onDown, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+  if (!quick) return null;
+  return (
+    <div className="context-menu" ref={menu} role="menu" style={{ left: Math.min(at.x, window.innerWidth - 200), top: Math.min(at.y, window.innerHeight - 100) }}>
+      <QuickChatItems onDone={onClose} quick={quick} />
     </div>
   );
 }
@@ -462,6 +627,26 @@ function remember(key: string, value: unknown) {
   }
 }
 
+const PROJECT_ORDER_KEY = "thingmaker.sidebar.projectOrder";
+const SESSION_ORDERS_KEY = "thingmaker.sidebar.sessionOrders";
+
+/**
+ * The house: Home, every open session at a glance. Its dot says something is
+ * waiting on you (a Big Thing's question, or a session that stopped).
+ */
+function HomeButton() {
+  const active = useStore((s) => s.view.kind === "home");
+  const waiting = useStore((s) => Object.entries(s.sessions).filter(([id, session]) => (session.attention === "needs_input" || session.attention === "failed") && !isWorkerIn(s, id, session)).length);
+  const setView = useStore((s) => s.setView);
+  const label = waiting > 0 ? t("Home: {n} need you", { n: waiting }) : t("Home: your crew");
+  return (
+    <button aria-current={active ? "page" : undefined} aria-label={label} className={`icon-button home-button ${active ? "home-button-active" : ""}`} onClick={() => setView({ kind: "home" })} title={label} type="button">
+      <IconHome />
+      {waiting > 0 && <span aria-hidden="true" className="home-button-dot" />}
+    </button>
+  );
+}
+
 export function Sidebar() {
   const workspaces = useStore((s) => s.workspaces);
   const inspections = useStore((s) => s.inspections);
@@ -473,8 +658,8 @@ export function Sidebar() {
   const loadRecords = useStore((s) => s.loadRecords);
   const addWorkspaceByPicker = useStore((s) => s.addWorkspaceByPicker);
   const records = useStore((s) => s.records);
-  const showHidden = useStore((s) => s.showHidden);
-  const setShowHidden = useStore((s) => s.setShowHidden);
+  const expandedArchives = useStore((s) => s.expandedArchives);
+  const toggleArchiveList = useStore((s) => s.toggleArchiveList);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const setView = useStore((s) => s.setView);
   const loadProviders = useStore((s) => s.loadProviders);
@@ -502,7 +687,22 @@ export function Sidebar() {
   // Folded workspaces, and the Pinned group, stay folded across restarts.
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => remembered("thingmaker.sidebar.collapsed", {}));
   const [pinnedCollapsed, setPinnedCollapsed] = useState(() => remembered("thingmaker.sidebar.pinnedCollapsed", false));
-  const [menu, setMenu] = useState<{ row: Row; at: { x: number; y: number } } | null>(null);
+  const [menu, setMenu] = useState<SessionMenuTarget | null>(null);
+  const closeSessionMenu = useCallback(() => setMenu(null), []);
+  // A project's own choice of where new sessions go; one with none follows the
+  // general setting.
+  const newestFirstByDefault = useStore((s) => s.uiPrefs.newSessionsAtTop === true);
+  const [newestFirstByProject, setNewestFirstByProject] = useState(() =>
+    remembered<Record<string, boolean>>("thingmaker.sidebar.newestFirst", {}),
+  );
+  const [sessionOrders, setSessionOrders] = useState(() =>
+    remembered<Record<string, unknown> | null>(SESSION_ORDERS_KEY, {}) ?? {},
+  );
+  const restoreSessionFocus = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    restoreSessionFocus.current?.focus();
+    restoreSessionFocus.current = null;
+  }, [sessionOrders]);
   /** Agent session id of the row being renamed inline. */
   const [renaming, setRenaming] = useState<string | null>(null);
   // Orchestrators whose workers are shown. Folded by default: a long run
@@ -561,16 +761,30 @@ export function Sidebar() {
   const [removing, setRemoving] = useState<{ id: string; name: string; live: number } | null>(null);
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
   const [wiping, setWiping] = useState<{ id: string; name: string } | null>(null);
-  const [projectMenu, setProjectMenu] = useState<{ id: string; name: string; live: number; at: { x: number; y: number } } | null>(null);
+  const [projectMenu, setProjectMenu] = useState<{ id: string; name: string; live: number; at: { x: number; y: number }; trigger: HTMLButtonElement | null } | null>(null);
+  const [projectOrder, setProjectOrder] = useState(() => {
+    const stored = remembered<unknown>(PROJECT_ORDER_KEY, []);
+    return Array.isArray(stored) ? stored.filter((id): id is string => typeof id === "string") : [];
+  });
+  const restoreProjectFocus = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    restoreProjectFocus.current?.focus();
+    restoreProjectFocus.current = null;
+  }, [projectOrder]);
 
   /** Rows per workspace, so the pinned group can be assembled across them. */
-  const groups = workspaces.map((workspace) => {
+  const quickChats = useStore((s) => s.quickChats);
+  const newQuickChat = useStore((s) => s.newQuickChat);
+  const [quickMenu, setQuickMenu] = useState<{ workspaceId: string; at: { x: number; y: number } } | null>(null);
+  const quickById = new Map(quickChats.map((chat) => [chat.workspaceId, chat]));
+  const groups = workspaces.filter((workspace) => !quickById.get(workspace.id)?.deleting).map((workspace) => {
     const inspection = inspections[workspace.id];
     const trusted = inspection?.record.trustState === "trusted_local" && !inspection.trustStale;
     const project = basename(workspace.displayPath);
     const live = sessionOrder.map((id) => sessions[id]).filter((s): s is NonNullable<typeof s> => !!s && s.workspaceId === workspace.id);
     const liveIds = new Set(live.map((s) => s.handle.id));
     const workspaceRecords = records[workspace.id] ?? [];
+    const creationTimes = new Map(workspaceRecords.map((record) => [record.agentSessionId, record.createdAt]));
     const archived = new Set(workspaceRecords.filter((r) => r.archiveState === "archived").map((r) => r.agentSessionId));
     const pinned = new Set(workspaceRecords.filter((r) => r.pinned).map((r) => r.agentSessionId));
     // A rename is a desktop overlay, so it wins over the derived title.
@@ -592,6 +806,7 @@ export function Sidebar() {
       running: session.projection.foreground === "running" || session.projection.foreground === "cancelling" || session.projection.foreground === "awaiting_user",
       exited: session.projection.process === "exited",
       updated: undefined,
+      createdAt: creationTimes.get(session.snapshot.agentSessionId ?? "") ?? session.openedAt,
       trusted,
       pinned: session.snapshot.agentSessionId !== null && pinned.has(session.snapshot.agentSessionId),
       archived: false,
@@ -619,6 +834,7 @@ export function Sidebar() {
         running: false,
         exited: false,
         updated: record.lastSeen ? new Date(record.lastSeen).toISOString() : undefined,
+        createdAt: record.createdAt,
         trusted,
         pinned: pinned.has(record.agentSessionId),
         archived: archived.has(record.agentSessionId),
@@ -627,6 +843,19 @@ export function Sidebar() {
       }));
 
     const rows = [...liveRows, ...storedRows];
+    const active = rows.filter((row) => !row.pinned && !row.archived);
+    const activeIds = new Set(active.map((row) => row.id));
+    const hasParent = (row: Row) => row.parent !== null && activeIds.has(row.parent);
+    const children = active.filter(hasParent);
+    const newestFirst = newestFirstByProject[workspace.id] ?? newestFirstByDefault;
+    const chronological = active.filter((row) => !hasParent(row)).sort((a, b) =>
+      ((a.createdAt ?? 0) - (b.createdAt ?? 0)) * (newestFirst ? -1 : 1),
+    );
+    const rootRows = orderSessionRows(
+      chronological,
+      sessionOrders[`project:${workspace.id}`],
+      newestFirst,
+    );
     return {
       workspace,
       inspection,
@@ -634,28 +863,78 @@ export function Sidebar() {
       project,
       liveCount: live.length,
       // Pinned sessions are listed once, in the Pinned group at the top.
-      unpinned: nestWorkers(rows.filter((row) => !row.pinned && !row.archived)),
+      unpinned: nestWorkers([...rootRows, ...children]),
+      rootRows,
       pinnedRows: rows.filter((row) => row.pinned && !row.archived),
       archivedRows: rows.filter((row) => row.archived),
     };
   });
 
-  const allPinned = groups.flatMap((group) => group.pinnedRows);
-  const manyProjects = workspaces.length > 1;
+  const allPinned = orderSessionRows(groups.flatMap((group) => group.pinnedRows), sessionOrders.pinned);
+  // Quick chats are listed on their own, newest first, below the projects.
+  const projectGroups = groups.filter((group) => !quickById.has(group.workspace.id));
+  if (projectOrder.length > 0) {
+    const positions = new Map(projectOrder.map((id, index) => [id, index]));
+    // The registry returns newest first. Append projects added since the last move in creation order.
+    projectGroups.sort((a, b) =>
+      (positions.get(a.workspace.id) ?? projectOrder.length) - (positions.get(b.workspace.id) ?? projectOrder.length)
+      || a.workspace.createdAt - b.workspace.createdAt,
+    );
+  }
+  const projectMenuIndex = projectGroups.findIndex(({ workspace }) => workspace.id === projectMenu?.id);
+  const moveProject = (destination: number) => {
+    if (!projectMenu || projectMenuIndex < 0 || destination < 0 || destination >= projectGroups.length) return;
+    const next = projectGroups.map(({ workspace }) => workspace.id);
+    next.splice(projectMenuIndex, 1);
+    next.splice(destination, 0, projectMenu.id);
+    restoreProjectFocus.current = projectMenu.trigger;
+    setProjectOrder(next);
+    remember(PROJECT_ORDER_KEY, next);
+  };
+  const quickGroups = groups
+    .filter((group) => quickById.has(group.workspace.id))
+    .sort((a, b) => (quickById.get(b.workspace.id)?.createdAt ?? 0) - (quickById.get(a.workspace.id)?.createdAt ?? 0));
+  const manyProjects = projectGroups.length > 1;
+  const menuProject = projectGroups.find(({ workspace }) => workspace.id === menu?.row.workspaceId);
+  const orderScope = menu?.row.pinned ? "pinned" : `project:${menu?.row.workspaceId}`;
+  const moveKeys = (menu?.row.pinned ? allPinned : menuProject?.rootRows ?? [])
+    .map(sessionOrderKey)
+    .filter((key): key is string => key !== null);
+  const menuKey = menu ? sessionOrderKey(menu.row) : null;
+  const moveIndex = menuKey === null ? -1 : moveKeys.indexOf(menuKey);
+  const moveSession = (step: number) => {
+    const destination = moveIndex + step;
+    if (!menu || menuKey === null || moveIndex < 0 || destination < 0 || destination >= moveKeys.length) return;
+    const next = [...moveKeys];
+    next.splice(moveIndex, 1);
+    next.splice(destination, 0, menuKey);
+    const saved = sessionOrders[orderScope];
+    const missing = Array.isArray(saved) ? saved.filter((key) => typeof key === "string" && !next.includes(key)) : [];
+    const orders = { ...sessionOrders, [orderScope]: [...next, ...missing] };
+    restoreSessionFocus.current = menu.trigger;
+    setSessionOrders(orders);
+    remember(SESSION_ORDERS_KEY, orders);
+  };
 
   return (
     <nav aria-label={t("Workspaces and sessions")} className="sidebar" style={IS_REMOTE ? undefined : { width }}>
       {!IS_REMOTE && <SidebarResizer onResize={resize} width={width} />}
       <div className="sidebar-top" data-tauri-drag-region>
+        <HomeButton />
         <button aria-label={t("Hide sidebar (⌘B)")} className="icon-button remote-hidden" onClick={toggleSidebar} title={t("Hide sidebar (⌘B)")} type="button">
           <IconSidebar />
         </button>
+        {!IS_REMOTE && (
+          <button aria-label={t("New quick chat")} className="icon-button" onClick={() => void newQuickChat()} title={t("New quick chat: a conversation outside any project")} type="button">
+            <IconQuickChat />
+          </button>
+        )}
         <span className="sidebar-top-spacer" data-tauri-drag-region />
         {!IS_REMOTE && <NavArrows />}
       </div>
 
       <div className={`sidebar-body ${scrolling ? "scrolling" : ""}`} onScroll={onScroll} ref={body}>
-        {workspaces.length === 0 && (
+        {projectGroups.length === 0 && (
           <button className="sidebar-empty" onClick={() => void addWorkspaceByPicker()} type="button">
             <IconFolder size={18} />
             <span>
@@ -685,7 +964,7 @@ export function Sidebar() {
                 {allPinned.map((row) => (
                   <SessionRow
                     key={`pinned-${row.workspaceId}-${row.liveId ?? row.id}`}
-                    onMenu={(target, at) => setMenu({ row: target, at })}
+                    onMenu={setMenu}
                     onRename={(title) => {
                       setRenaming(null);
                       if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
@@ -700,7 +979,7 @@ export function Sidebar() {
           </section>
         )}
 
-        {workspaces.length > 0 && (
+        {projectGroups.length > 0 && (
           <div className="sidebar-section-head">
             <span>{t("Projects")}</span>
             <button aria-label={t("Add a project (⌘O)")} className="icon-button icon-button-xs remote-hidden" onClick={() => void addWorkspaceByPicker()} title={t("Add a project (⌘O)")} type="button">
@@ -709,8 +988,9 @@ export function Sidebar() {
           </div>
         )}
 
-        {groups.map(({ workspace, inspection, trusted, project, liveCount, unpinned, pinnedRows, archivedRows }) => {
+        {projectGroups.map(({ workspace, inspection, trusted, project, liveCount, unpinned, pinnedRows, archivedRows }) => {
           const selected = view.kind === "workspace" && view.workspaceId === workspace.id;
+          const archiveExpanded = expandedArchives[workspace.id] ?? false;
           const isCollapsed = collapsed[workspace.id] ?? false;
           return (
             <section className="ws-group" key={workspace.id}>
@@ -719,7 +999,8 @@ export function Sidebar() {
                 onContextMenu={(event) => {
                   if (IS_REMOTE) return;
                   event.preventDefault();
-                  setProjectMenu({ id: workspace.id, name: project, live: liveCount, at: { x: event.clientX, y: event.clientY } });
+                  const trigger = event.currentTarget.querySelector<HTMLButtonElement>(".ws-name");
+                  setProjectMenu({ id: workspace.id, name: project, live: liveCount, at: { x: event.clientX, y: event.clientY }, trigger });
                 }}
               >
                 <button aria-label={isCollapsed ? t("Expand") : t("Collapse")} className="icon-button icon-button-xs" onClick={() => {
@@ -729,7 +1010,20 @@ export function Sidebar() {
                   }} type="button">
                   <IconChevron open={!isCollapsed} size={14} />
                 </button>
-                <button aria-current={selected ? "page" : undefined} className="ws-name" onClick={() => void selectWorkspace(workspace.id)} title={workspace.displayPath} type="button">
+                <button
+                  aria-current={selected ? "page" : undefined}
+                  className="ws-name"
+                  onClick={() => void selectWorkspace(workspace.id)}
+                  onKeyDown={(event) => {
+                    if (IS_REMOTE || (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10"))) return;
+                    event.preventDefault();
+                    const trigger = event.currentTarget;
+                    const { left, bottom } = trigger.getBoundingClientRect();
+                    setProjectMenu({ id: workspace.id, name: project, live: liveCount, at: { x: left, y: bottom }, trigger });
+                  }}
+                  title={workspace.displayPath}
+                  type="button"
+                >
                   <span className="ws-glyph">
                     <IconFolder size={14} />
                   </span>
@@ -801,7 +1095,7 @@ export function Sidebar() {
                         <SessionGroup key={row.liveId ?? row.id}>
                           <SessionRow
                             depth={depth}
-                            onMenu={(target, at) => setMenu({ row: target, at })}
+                            onMenu={setMenu}
                             onRename={(title) => {
                               setRenaming(null);
                               if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
@@ -844,16 +1138,16 @@ export function Sidebar() {
                   )}
                   {archivedRows.length > 0 && (
                     <li>
-                      <button className="disclosure" onClick={() => setShowHidden(!showHidden)} type="button">
-                        <IconChevron open={showHidden} size={12} /> {t("Archived ({count})", { count: archivedRows.length })}
+                      <button className="disclosure" aria-expanded={archiveExpanded} onClick={() => toggleArchiveList(workspace.id)} type="button">
+                        <IconChevron open={archiveExpanded} size={12} /> {t("Archived ({count})", { count: archivedRows.length })}
                       </button>
                     </li>
                   )}
-                  {showHidden &&
+                  {archiveExpanded &&
                     archivedRows.map((row) => (
                       <SessionRow
                         key={`archived-${row.id}`}
-                        onMenu={(target, at) => setMenu({ row: target, at })}
+                        onMenu={setMenu}
                         onRename={(title) => {
                           setRenaming(null);
                           if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
@@ -867,25 +1161,101 @@ export function Sidebar() {
             </section>
           );
         })}
+
+        {quickGroups.length > 0 && (
+          <section className="ws-group quick-chats">
+            <div className="sidebar-section-head">
+              <span>{t("Quick Chats")}</span>
+              <button aria-label={t("New quick chat")} className="icon-button icon-button-xs remote-hidden" onClick={() => void newQuickChat()} title={t("New quick chat")} type="button">
+                <IconPlus size={14} />
+              </button>
+            </div>
+            <ul className="sidebar-sessions">
+              {quickGroups.map(({ workspace, unpinned, archivedRows }) => {
+                const top = [...unpinned, ...archivedRows].filter((row) => !row.parent);
+                if (top.length === 0) {
+                  // Not started yet: its start page.
+                  const selected = view.kind === "workspace" && view.workspaceId === workspace.id;
+                  const temporary = quickById.get(workspace.id)?.temporary;
+                  return (
+                    <li
+                      className="session-li"
+                      key={workspace.id}
+                      onContextMenu={(event) => {
+                        if (IS_REMOTE) return;
+                        event.preventDefault();
+                        setQuickMenu({ workspaceId: workspace.id, at: { x: event.clientX, y: event.clientY } });
+                      }}
+                    >
+                      <button aria-current={selected ? "page" : undefined} className={`session-row stored ${selected ? "selected" : ""}`} onClick={() => void selectWorkspace(workspace.id)} type="button">
+                        <span className="session-lead session-lead-stored">
+                          <IconQuickChat size={14} />
+                        </span>
+                        <span className="session-label">
+                          <span className="sidebar-title">{t("New chat")}</span>
+                          {temporary && (
+                            <span className="quick-temporary-mark" title={t("Temporary chat: deleted when ThingMaker quits")}>
+                              <IconTemporaryChat size={13} />
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                }
+                return top.map((row) => (
+                  <SessionRow
+                    key={`quick-${row.liveId ?? row.id}`}
+                    onMenu={setMenu}
+                    onRename={(title) => {
+                      setRenaming(null);
+                      if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
+                    }}
+                    renaming={renaming === row.id}
+                    row={row}
+                  />
+                ));
+              })}
+            </ul>
+          </section>
+        )}
       </div>
+
+      {quickMenu && <QuickChatMenu at={quickMenu.at} onClose={() => setQuickMenu(null)} workspaceId={quickMenu.workspaceId} />}
 
       {menu && (
         <RowMenu
           at={menu.at}
-          onClose={() => setMenu(null)}
+          onClose={closeSessionMenu}
+          onMoveDown={moveIndex >= 0 && moveIndex < moveKeys.length - 1 ? () => moveSession(1) : undefined}
+          onMoveUp={moveIndex > 0 ? () => moveSession(-1) : undefined}
           onRename={() => setRenaming(menu.row.id)}
           parentLabel={(menu.row.parent && groups.flatMap((group) => [...group.unpinned, ...group.pinnedRows, ...group.archivedRows]).find((row) => row.id === menu.row.parent)?.label) || null}
           row={menu.row}
+          trigger={menu.trigger}
         />
       )}
 
-      {projectMenu && (
+      {projectMenu && projectMenuIndex >= 0 && (
         <ProjectMenu
           at={projectMenu.at}
+          newestFirst={newestFirstByProject[projectMenu.id] ?? newestFirstByDefault}
+          togglePlacement={() => {
+            const chosen = !(newestFirstByProject[projectMenu.id] ?? newestFirstByDefault);
+            const next = { ...newestFirstByProject };
+            // Choosing what the general setting already says goes back to following it.
+            if (chosen === newestFirstByDefault) delete next[projectMenu.id];
+            else next[projectMenu.id] = chosen;
+            setNewestFirstByProject(next);
+            remember("thingmaker.sidebar.newestFirst", next);
+          }}
           onClose={() => setProjectMenu(null)}
+          onMoveDown={projectMenuIndex < projectGroups.length - 1 ? () => moveProject(projectMenuIndex + 1) : undefined}
+          onMoveUp={projectMenuIndex > 0 ? () => moveProject(projectMenuIndex - 1) : undefined}
           onRemove={() => setRemoving({ id: projectMenu.id, name: projectMenu.name, live: projectMenu.live })}
           onRenameFolder={() => setRenamingFolder(projectMenu.id)}
           onWipe={() => setWiping({ id: projectMenu.id, name: projectMenu.name })}
+          trigger={projectMenu.trigger}
           workspaceId={projectMenu.id}
         />
       )}
@@ -940,9 +1310,9 @@ export function Sidebar() {
               <div className="sidebar-meter-row" key={`${provider}-${row}`} title={snapshot.limitReached ? `${title} · ${t("limit reached")}` : title}>
                 <span className={`sidebar-meter-name ${snapshot.limitReached ? "sidebar-meter-limit" : ""}`}>{row === 0 && <ProviderLogo provider={provider} size={16} />}</span>
                 {pair.short
-                  ? <UsageMeter usage={pair.short} {...(pair.group ? { shortName: `${pair.group} · 5h` } : {})} />
+                  ? <UsageMeter usage={pair.short} fetchedAtUnixMs={snapshot.fetchedAtUnixMs} {...(pair.group ? { shortName: `${pair.group} · 5h` } : {})} />
                   : <span className="sidebar-meter-group">{pair.group}</span>}
-                {pair.long ? <UsageMeter usage={pair.long} {...(pair.group ? { shortName: "7d" } : {})} /> : <span />}
+                {pair.long ? <UsageMeter usage={pair.long} fetchedAtUnixMs={snapshot.fetchedAtUnixMs} {...(pair.group ? { shortName: "7d" } : {})} /> : <span />}
               </div>
             ));
           })}

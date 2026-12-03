@@ -10,6 +10,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   COMMANDS,
   type BackgroundOutput,
+  type ContinuityArchive,
+  type ContinuityPage,
   type EnqueueOutcome,
   type KeepAwakeStatus,
   type ProviderUpdateResult,
@@ -23,12 +25,18 @@ import {
   type UrDecision,
   type UrPullRequest,
   type LocalPullEvent,
+  type LocalImagesInstallEvent,
+  type LocalImagesPullEvent,
+  type LocalImagesStatus,
+  type LocalImagesTry,
+  type LocalImageProgress,
   type AccountView,
   type LocalStatus,
   type UrSeatRecord,
   type UrStartRequest,
   type NestedReport,
   type JobView,
+  type TeamChatView,
   type JobRetryPolicy,
   type AttachmentPreview,
   type GoalEdit,
@@ -69,7 +77,12 @@ import {
   type McpInstallOutcome,
   type McpOverview,
   type MemberResourceCatalog,
+  type CatalogItem,
+  type CatalogSkillPreview,
+  type CatalogStatus,
   type MemberResourceSelection,
+  type ImportedSkillsProvider,
+  type ImportedSkillsStatus,
   type McpProbe,
   type McpScope,
   type McpServerSpec,
@@ -145,6 +158,7 @@ import {
   type ProviderLocation,
   type ProviderModel,
   type QuotaSnapshot,
+  type CrewDigest,
 } from "@thingmaker/contracts";
 import { t } from "./i18n";
 
@@ -164,11 +178,14 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 
 export type OpenRequest = {
   localAccess?: LocalAccess;
+  forkSource?: { workspaceId: string; agentSessionId: string };
   resources?: MemberResourceSelection;
   workspaceId: string;
   mode: { mode: "new" } | { mode: "resume"; session_id: string } | { mode: "fork"; session_id: string };
   /** Which provider to launch. On a resume the session's own record wins. */
   provider?: Provider;
+  /** Pin this session to an account without changing the provider's active account. */
+  accountId?: string;
   model?: string;
   reasoningEffort?: string;
   /** The team the session starts with; absent keeps its own, or the default. */
@@ -186,6 +203,21 @@ export const api = {
   webBrowserOpen: () => call<SessionHandle>(COMMANDS.webBrowserOpen),
   webControl: (handle: SessionHandle, action: import("@thingmaker/contracts").WebAction) =>
     call<import("@thingmaker/contracts").WebFrame>(COMMANDS.webControl, { handle, action }),
+  voiceStatus: () => call<boolean>(COMMANDS.voiceStatus),
+  voicePermission: () => call<void>(COMMANDS.voicePermission),
+  voiceDownload: (onProgress: (event: import("./voice").VoiceDownload) => void) => {
+    const channel = new Channel<import("./voice").VoiceDownload>(); channel.onmessage = onProgress;
+    return call<void>(COMMANDS.voiceDownload, { channel });
+  },
+  voiceRemove: () => call<void>(COMMANDS.voiceRemove),
+  voiceCancelDownload: () => call<void>(COMMANDS.voiceCancelDownload),
+  voiceDevices: () => call<{ id: string; name: string }[]>(COMMANDS.voiceDevices),
+  voiceStart: (id: string, onEvent: (event: import("./voice").VoiceEvent) => void) => {
+    const channel = new Channel<import("./voice").VoiceEvent>(); channel.onmessage = onEvent;
+    return call<void>(COMMANDS.voiceStart, { id, channel });
+  },
+  voiceStop: (id: string, cancel = false) => call<void>(COMMANDS.voiceStop, { id, cancel }),
+  voiceCleanup: (text: string, localOnly = false) => call<string>(COMMANDS.voiceCleanup, { text, localOnly }),
   screenDevices: () => call<import("@thingmaker/contracts").ScreenDevice[]>(COMMANDS.screenDevices),
   screenCapture: (device: import("@thingmaker/contracts").ScreenDevice) => call<string>(COMMANDS.screenCapture, { device }),
   screenStreamStart: (device: import("@thingmaker/contracts").ScreenDevice, onEvent: (event: import("@thingmaker/contracts").ScreenStreamEvent) => void) => {
@@ -226,7 +258,18 @@ export const api = {
   sessionSetConfigOption: (handle: SessionHandle, configId: string, value: unknown) =>
     call<unknown>(COMMANDS.sessionSetConfigOption, { request: { handle, configId, value } }),
   sessionStop: (handle: SessionHandle) => call<ExitInfo>(COMMANDS.sessionStop, { handle }),
+  continuitySave: (handle: SessionHandle, markdown: string) => call<ContinuityArchive>(COMMANDS.continuitySave, { handle, markdown }),
+  continuityAttach: (source: SessionHandle, target: SessionHandle, archiveId: string) => call<void>(COMMANDS.continuityAttach, { source, target, archiveId }),
+  continuityRead: (handle: SessionHandle, archiveId: string, offset = 0, limit = 12000) => call<ContinuityPage>(COMMANDS.continuityRead, { handle, archiveId, offset, limit }),
   sessionListOpen: () => call<OpenSessionEntry[]>(COMMANDS.sessionListOpen),
+  /** The crew digest for the desktop widget and the phone (crew.rs). */
+  crewPublish: (digest: CrewDigest) => call<void>(COMMANDS.crewPublish, { digest }),
+  crewSummary: () => call<CrewDigest | null>(COMMANDS.crewSummary),
+  /** From the crew widget: the main window opens this session. */
+  crewOpen: (sessionId: string) => call<void>(COMMANDS.crewOpen, { sessionId }),
+  crewWidgetFit: (height: number) => call<void>(COMMANDS.crewWidgetFit, { height }),
+  /** Forgets where the widget was dragged: back to its corner. */
+  crewWidgetReset: () => call<void>(COMMANDS.crewWidgetReset),
   /**
    * Retained events after `after`, fetched a page at a time: a long session's
    * whole history in one reply is tens of megabytes, more than the Android
@@ -280,6 +323,8 @@ export const api = {
     call<RemovedSkill>(COMMANDS.skillRemove, { request: { scope, workspaceId, directoryName, keepBackup } }),
   mcpOverview: (workspaceId: string | null) => call<McpOverview>(COMMANDS.mcpOverview, { workspaceId }),
   memberResources: (workspaceId: string | null, provider: Provider | "opencode", local = false, localAccess?: LocalAccess) => call<MemberResourceCatalog>(COMMANDS.memberResources, { workspaceId, provider, local, ...(localAccess ? { localAccess } : {}) }),
+  /** Copies every skill the provider has into ThingMaker's imported-skills folder, or brings the copies up to date; reload the catalog afterwards. */
+  importedSkillsSetup: (provider: ImportedSkillsProvider, workspaceId: string | null) => call<ImportedSkillsStatus>(COMMANDS.importedSkillsSetup, { provider, workspaceId }),
   mcpCatalog: () => call<McpCatalogEntry[]>(COMMANDS.mcpCatalog),
   mcpParse: (text: string, name?: string) => call<McpServerSpec[]>(COMMANDS.mcpParse, { request: { text, name: name ?? null } }),
   mcpInstall: (workspaceId: string | null, spec: McpServerSpec, providers: Provider[], scope: McpScope) =>
@@ -291,6 +336,11 @@ export const api = {
   runtimeEnvRemove: (name: string) => call<string[]>(COMMANDS.runtimeEnvRemove, { name }),
   workspaceRemove: (workspaceId: string) => call<void>(COMMANDS.workspaceRemove, { workspaceId }),
   workspaceWipeSessions: (workspaceId: string) => call<WipeReport>(COMMANDS.workspaceWipeSessions, { workspaceId }),
+  quickChatList: () => call<import("@thingmaker/contracts").QuickChat[]>(COMMANDS.quickChatList),
+  quickChatCreate: (temporary = false) =>
+    call<{ chat: import("@thingmaker/contracts").QuickChat; workspace: WorkspaceRecord }>(COMMANDS.quickChatCreate, { temporary }),
+  quickChatSetTemporary: (workspaceId: string, temporary: boolean) => call<import("@thingmaker/contracts").QuickChat>(COMMANDS.quickChatSetTemporary, { workspaceId, temporary }),
+  quickChatDelete: (workspaceId: string) => call<void>(COMMANDS.quickChatDelete, { workspaceId }),
   workspaceRenameFolder: (workspaceId: string, newName: string) => call<RenameReport>(COMMANDS.workspaceRenameFolder, { workspaceId, newName }),
   workspaceImage: (workspaceId: string, relative: string) => call<WorkspaceImage>(COMMANDS.workspaceImage, { workspaceId, relative }),
   generatedImage: (path: string) => call<WorkspaceImage>(COMMANDS.generatedImage, { path }),
@@ -418,9 +468,13 @@ export const api = {
   odysseyWorkspaceNotes: (workspaceId: string) => call<WorkspaceNotes>(COMMANDS.odysseyWorkspaceNotes, { request: { workspaceId } }),
   sessionRecords: (workspaceId: string) => call<SessionRecord[]>(COMMANDS.sessionRecords, { workspaceId }),
   openExternal: (url: string) => call<void>(COMMANDS.openExternal, { url }),
+  artifactViewShow: (url: string, bounds: { x: number; y: number; width: number; height: number; zoom?: number }) => call<void>(COMMANDS.artifactViewShow, { url, bounds }),
+  artifactViewBounds: (bounds: { x: number; y: number; width: number; height: number; zoom?: number }) => call<void>(COMMANDS.artifactViewBounds, { bounds }),
+  artifactViewHide: () => call<void>(COMMANDS.artifactViewHide),
   providersStatus: () => call<ProviderInfo[]>(COMMANDS.providersStatus),
   providerSetLocation: (provider: Provider, location: ProviderLocation | null) =>
     call<void>(COMMANDS.providerSetLocation, { request: { provider, location } }),
+  providerLoginTerminal: (account: string) => call<TerminalInfo>(COMMANDS.providerLoginTerminal, { account }),
   providerLoginStart: (provider: Provider, onEvent: (event: LoginEvent) => void, account?: string) => {
     const channel = new Channel<LoginEvent>();
     channel.onmessage = onEvent;
@@ -440,6 +494,28 @@ export const api = {
   localDelete: (name: string) => call<void>(COMMANDS.localDelete, { name }),
   localAllowLoopback: () => call<boolean>(COMMANDS.localAllowLoopback),
   localSetWindow: (name: string, tokens: number) => call<void>(COMMANDS.localSetWindow, { name, tokens }),
+  localImagesStatus: () => call<LocalImagesStatus>(COMMANDS.localImagesStatus),
+  /** Installs the image engine, streaming its steps. Resolves when the install has started. */
+  localImagesInstall: (onEvent: (event: LocalImagesInstallEvent) => void) => {
+    const channel = new Channel<LocalImagesInstallEvent>();
+    channel.onmessage = onEvent;
+    return call<void>(COMMANDS.localImagesInstall, { onEvent: channel });
+  },
+  localImagesInstallCancel: () => call<boolean>(COMMANDS.localImagesInstallCancel),
+  /** Downloads an image model by its id (`flux2-klein-4b`), streaming progress. Resolves when the download has started. */
+  localImagesPull: (id: string, onEvent: (event: LocalImagesPullEvent) => void) => {
+    const channel = new Channel<LocalImagesPullEvent>();
+    channel.onmessage = onEvent;
+    return call<void>(COMMANDS.localImagesPull, { id, onEvent: channel });
+  },
+  localImagesPullCancel: (id: string) => call<boolean>(COMMANDS.localImagesPullCancel, { id }),
+  localImagesDelete: (id: string) => call<void>(COMMANDS.localImagesDelete, { id }),
+  /** Makes one small test picture with an installed model, streaming its progress; resolves when it is done (tens of seconds). */
+  localImagesTry: (id: string, prompt: string, onProgress: (progress: LocalImageProgress) => void = () => undefined) => {
+    const channel = new Channel<LocalImageProgress>();
+    channel.onmessage = onProgress;
+    return call<LocalImagesTry>(COMMANDS.localImagesTry, { id, prompt, onProgress: channel });
+  },
   providerVersions: (askLatest: boolean) => call<ProviderVersion[]>(COMMANDS.providerVersions, { askLatest }),
   providerUpdate: (provider: Provider) => call<ProviderUpdateResult>(COMMANDS.providerUpdate, { provider }),
   providerInstall: (provider: Provider) => call<string>(COMMANDS.providerInstall, { provider }),
@@ -450,17 +526,18 @@ export const api = {
     channel.onmessage = onProgress;
     return call<void>(COMMANDS.appUpdateInstall, { onProgress: channel });
   },
-  providerQuota: (provider: Provider) => call<QuotaSnapshot>(COMMANDS.providerQuota, { provider }),
+  providerQuota: (provider: Provider) => call<QuotaSnapshot | null>(COMMANDS.providerQuota, { provider }),
   providerLogout: (provider: Provider, account?: string) => call<void>(COMMANDS.providerLogout, { provider, account: account ?? null }),
   accountsList: (provider: Provider) => call<AccountView[]>(COMMANDS.accountsList, { provider }),
   accountAdd: (provider: Provider, label: string) => call<AccountView>(COMMANDS.accountAdd, { provider, label }),
   accountRename: (provider: Provider, id: string, label: string) => call<void>(COMMANDS.accountRename, { provider, id, label }),
-  accountRemove: (provider: Provider, id: string) => call<void>(COMMANDS.accountRemove, { provider, id }),
+  accountRemove: (provider: Provider, id: string, localOnly = false) => call<string | null>(COMMANDS.accountRemove, { provider, id, localOnly }),
   accountSetActive: (provider: Provider, id: string) => call<void>(COMMANDS.accountSetActive, { provider, id }),
   delegationComboGet: (handle: SessionHandle) => call<Combo | null>(COMMANDS.delegationComboGet, { handle }),
   delegationComboSet: (handle: SessionHandle, combo: Combo) => call<Combo>(COMMANDS.delegationComboSet, { request: { handle, combo } }),
   delegationDefaultComboGet: () => call<Combo>(COMMANDS.delegationDefaultComboGet),
   delegationDefaultComboSet: (combo: Combo) => call<Combo>(COMMANDS.delegationDefaultComboSet, { combo }),
+  delegationChat: (handle: SessionHandle) => call<TeamChatView>(COMMANDS.delegationChat, { handle }),
   delegationJobs: (handle: SessionHandle) => call<JobView[]>(COMMANDS.delegationJobs, { handle }),
   delegationJobCancel: (handle: SessionHandle, jobId: string) => call<JobView>(COMMANDS.delegationJobCancel, { request: { handle, jobId } }),
   delegationJobRetry: (handle: SessionHandle, jobId: string) => call<JobView>(COMMANDS.delegationJobRetry, { request: { handle, jobId } }),
@@ -526,6 +603,20 @@ export const api = {
   worktreePin: (worktreeId: string, pinned: boolean) => call<void>(COMMANDS.worktreePin, { request: { worktreeId, pinned } }),
   openInEditor: (workspaceId: string, relative: string, editor: EditorProfile, line?: number) =>
     call<void>(COMMANDS.openInEditor, { request: { workspaceId, relative, editor, line: line ?? null } }),
+  /** Team catalogs (desktop only). Every catalog the person has, as last fetched. */
+  catalogSources: () => call<CatalogStatus[]>(COMMANDS.catalogSources),
+  /** Adds a catalog (`owner/name` or a git URL) and fetches it; the new catalog's status. */
+  catalogSourceAdd: (location: string, branch?: string) => call<CatalogStatus>(COMMANDS.catalogSourceAdd, { location, branch: branch ?? null }),
+  catalogSourceRemove: (id: string) => call<void>(COMMANDS.catalogSourceRemove, { id }),
+  /** Fetches one catalog again, or all of them; their statuses. */
+  catalogRefresh: (id?: string) => call<CatalogStatus[]>(COMMANDS.catalogRefresh, { id: id ?? null }),
+  /** Stores (or with null removes) an access token for a catalog, in the system keychain. */
+  catalogTokenSet: (id: string, token: string | null) => call<void>(COMMANDS.catalogTokenSet, { id, token }),
+  /** What one catalog, or every catalog, offers. */
+  catalogItems: (id?: string) => call<CatalogItem[]>(COMMANDS.catalogItems, { id: id ?? null }),
+  catalogSkillRead: (catalogId: string, path: string) => call<CatalogSkillPreview>(COMMANDS.catalogSkillRead, { catalogId, path }),
+  /** Installs a catalog's skill; the new skill's member-resource id. */
+  catalogSkillInstall: (catalogId: string, path: string) => call<string>(COMMANDS.catalogSkillInstall, { catalogId, path }),
 };
 
 export { toDesktopError };

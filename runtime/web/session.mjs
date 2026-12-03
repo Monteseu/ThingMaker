@@ -4,24 +4,20 @@ import { createServer } from "node:http";
 import { access, copyFile, link, mkdir, unlink } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { homedir } from "node:os";
+import { operateLentDocument } from "./lent-document.mjs";
+import { browserProxy, fetchDocument, httpUrl, publicAddress } from "./public-network.mjs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
 const root = process.env.THINGMAKER_WEB_MCP_DIR || fileURLToPath(new URL(".", import.meta.url));
-const portable = process.env.THINGMAKER_WEB_PORTABLE === "1";
 const dep = createRequire(resolve(root, "package.json"));
-const load = path => import(pathToFileURL(resolve(root, "dist/src", path)));
-const legacySearch = portable ? null : await load("tools/webSearch.js");
-const legacyRead = portable ? null : await load("tools/webRead.js");
-const legacyIndex = portable ? null : await load("search/index.js");
 const { McpServer } = dep("@modelcontextprotocol/sdk/server/mcp.js");
 const { StreamableHTTPServerTransport } = dep("@modelcontextprotocol/sdk/server/streamableHttp.js");
 const { z } = dep("zod");
-const { chromium } = dep(portable ? "playwright-core" : "playwright");
+const { chromium } = dep("playwright-core");
 const results = new Map();
 let resultSequence = 0;
 const token = randomUUID();
@@ -29,6 +25,39 @@ let enabled = process.env.THINGMAKER_WEB_ENABLED === "1";
 let browser, launching, context, page;
 
 let revision = 0;
+// Moves when the page itself changes under the person: another page or site,
+// a closed tab, a lent tab, or an agent action. Every kind of input must
+// match it, so typing never lands on a page the person was not looking at.
+let navigation = 0;
+let lastDocumentState;
+// Count the changes that move what a screenshot click would hit: elements
+// added or removed (a dialog, new controls), scrolling and resizing. Text,
+// attribute and focus changes are left out: live timestamps, carousels and
+// spinners change those constantly, and every click would be refused.
+function trackDocument() {
+  let changed = 0;
+  const bump = () => { changed++; };
+  new MutationObserver(bump).observe(document, {subtree:true, childList:true});
+  for (const type of ["scroll", "resize"]) {
+    window.addEventListener(type, bump, true);
+  }
+  Object.defineProperty(window, "__thingmakerFrameRevision", { get: () => changed });
+}
+
+async function currentRevision() {
+  const current = page;
+  if (current && !current.isClosed()) {
+    // The top document only: ad and widget frames change on their own, and
+    // one detaching mid-check must not break input.
+    const state = JSON.stringify(await current.mainFrame().evaluate(() => window.__thingmakerFrameRevision).catch(() => null));
+    if (state !== lastDocumentState) {
+      lastDocumentState = state;
+      revision++;
+    }
+  }
+  return revision;
+}
+
 function serialQueue() {
   let previous = Promise.resolve();
   return work => {
@@ -39,19 +68,23 @@ function serialQueue() {
 }
 const ordered = serialQueue();
 const research = serialQueue();
-function httpUrl(target) {
-  const url = new URL(target);
-  if (!["http:", "https:"].includes(url.protocol)) throw Error("Use an HTTP or HTTPS URL");
-  return url.href;
-}
+let proxy;
 async function newContext() {
   if (!browser?.isConnected()) {
-    launching ??= chromium.launch({ headless: true }).finally(() => { launching = undefined; });
+    launching ??= (async () => {
+      proxy ??= await browserProxy();
+      return chromium.launch({ headless:true, proxy,
+        args:["--force-webrtc-ip-handling-policy=disable_non_proxied_udp","--disable-quic"] });
+    })().finally(() => { launching = undefined; });
     browser = await launching;
   }
-  const next = await browser.newContext({ viewport: { width: 960, height: 720 }, acceptDownloads: false });
+  const next = await browser.newContext({ viewport: { width: 960, height: 720 }, acceptDownloads: false, serviceWorkers:"block" });
   next.setDefaultTimeout(5000);
-  await next.route("**/*", route => /^https?:/i.test(route.request().url()) ? route.continue() : route.abort());
+  await next.route("**/*", async route => {
+    try { await publicAddress(new URL(httpUrl(route.request().url())).hostname); }
+    catch { return route.abort(); }
+    return route.continue();
+  });
   return next;
 }
 async function withResearchPage(work) {
@@ -63,11 +96,12 @@ async function open(target) {
   const url = httpUrl(target);
   if (!context || !context.browser()?.isConnected()) {
     context = await newContext();
+    await context.addInitScript(trackDocument);
     context.on("page", next => {
       page = next;
-      revision++;
-      next.on("framenavigated", frame => { if (frame === next.mainFrame()) revision++; });
-      next.on("close", () => { if (page === next) page = context.pages().at(-1); revision++; });
+      revision++; navigation++;
+      next.on("framenavigated", (navigated) => { if (page === next && navigated === next.mainFrame()) { revision++; navigation++; } });
+      next.on("close", () => { if (page === next) page = context.pages().at(-1); revision++; navigation++; });
     });
   }
   if (!page || page.isClosed()) page = await context.newPage();
@@ -120,7 +154,7 @@ async function browserSearch(source, {query, site, lang, freshness, max_results 
 }
 
 async function readPdf(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+  const response = await fetchDocument(url);
   if (!response.ok) throw Error("Could not read PDF: HTTP "+response.status);
   const chunks = [];
   let bytes = 0;
@@ -136,15 +170,18 @@ const storeUrl = "https://chromewebstore.google.com/detail/browse/mfnicocicmmlkp
 const exec = promisify(execFile);
 let chromeTab, chromeDetached = false, browseClient;
 async function browseBinary() {
-  if (!portable) return resolve(homedir(), ".local/bin/browse");
-  const pkg = "@opencode/browse-windows-x64";
-  const source = resolve(root, "node_modules", pkg, "bin/browse.exe");
+  // Browse ships one native companion per system and processor.
+  const windows = process.platform === "win32";
+  const pkg = "@opencode/browse-"+(windows ? "windows" : process.platform)+"-"+process.arch;
+  const name = windows ? "browse.exe" : "browse";
+  const source = resolve(root, "node_modules", pkg, "bin", name);
   const cache = process.env.THINGMAKER_BROWSE_BIN_DIR;
   if (!cache) return source;
-  // The relay lives beyond the desktop process. Run a versioned copy so an
-  // active relay cannot lock program files during the next Windows upgrade.
-  const directory = resolve(cache, dep(pkg+"/package.json").version);
-  const binary = resolve(directory, "browse.exe");
+  // Multiple chats can use the same relay. Keep its running image outside the
+  // installation directory while a desktop update replaces it. A universal
+  // Mac holds one copy per processor.
+  const directory = resolve(cache, dep(pkg+"/package.json").version, ...(windows ? [] : [process.arch]));
+  const binary = resolve(directory, name);
   try { await access(binary); return binary; }
   catch (e) { if (e.code !== "ENOENT") throw e; }
   await mkdir(directory, {recursive:true});
@@ -177,35 +214,48 @@ async function lentTabs() {
     key:JSON.stringify([tab.browser, tab.targetId]), id:tab.tab, url:tab.url, title:tab.title,
   }));
 }
+function sameOrigin(value, origin) {
+  try { return new URL(httpUrl(value)).origin === origin; }
+  catch { return false; }
+}
 async function requireLentTab() {
   const current = (await lentTabs()).find(t => t.key === chromeTab.key && t.id === chromeTab.id);
-  if (!current) {
+  if (!current || !sameOrigin(current.url, chromeTab.origin)) {
     chromeDetached = true;
     chromeTab = undefined;
     throw Error("Chrome tab disconnected. Lend it again and choose it in ThingMaker.");
   }
-  chromeTab = current;
+  chromeTab = {...current, origin:chromeTab.origin};
   return current.id;
 }
 async function chromeCommand(command) {
   const tab = await requireLentTab();
-  const literal = JSON.stringify;
-  let action = "";
-  if (command.kind === "open") action = "await page.goto("+literal(command.url)+");";
-  if (command.kind === "act") {
-    const locator = command.ref ? "ref("+literal(command.ref)+")" :
-      "page.getByRole("+literal(command.role)+",{name:"+literal(command.name)+",exact:true})";
-    const value = literal(command.value);
-    const operations = { click:"click()", fill:"fill("+value+")", select:"selectOption({label:"+value+"})", press:"press("+value+")" };
-    action = "const element = "+locator+"; if (await element.count() !== 1) throw new Error("+
-      literal("Action not performed. Choose an element from this current snapshot. Use its ref or the complete role and name: ")+" + await snapshot({mode:'aria'})); await element."+operations[command.action]+";";
+  const origin = chromeTab.origin;
+  if (command.kind === "open" && !sameOrigin(command.url, origin)) {
+    throw Error("To use another site, lend its tab in ThingMaker.");
   }
-  const snapshot = await browseTool("execute",{tab, code:action+"return await snapshot({mode:'aria'});",timeoutMs:12000});
-  // Highlight what is selected now. In a long accessibility tree small models
-  // can otherwise mistake an unselected option (or an earlier turn) for it.
-  const selected = snapshot.split("\n").filter(line => /^\s*- option\b.*\[selected\]/.test(line));
-  const summary = selected.map(line => line.trim().replace(/^- option /,"")).join(", ").slice(0,1500);
-  return ((summary ? "Currently selected on this tab: "+summary+"\n" : "") + snapshot).slice(0,24000);
+  // Browse's Playwright-style actions and snapshots can span documents. Bind
+  // each read or edit to the document that checks the origin in the same task.
+  async function run(command) {
+    let result;
+    try {
+      const raw = await browseTool("eval", {tab, world:"isolated", expression:"(_, args) => (" + operateLentDocument.toString() + ")(args)",
+        arg:{origin, command},timeout:12000});
+      result = JSON.parse(raw);
+    } catch {
+      throw Error("Chrome action could not be completed on the shared site.");
+    }
+    if (result.disconnected) {
+      chromeDetached = true;
+      chromeTab = undefined;
+      throw Error("Chrome tab disconnected. Lend it again and choose it in ThingMaker.");
+    }
+    if (result.refused || typeof result.text !== "string") throw Error("Chrome action could not be completed on the shared site.");
+    return result.text;
+  }
+  const result = await run(command);
+  await requireLentTab();
+  return command.kind === "act" ? run({kind:"page"}) : result;
 }
 async function browsePair() {
   // With a zero wait Browse prints a valid code and exits 1 (not yet redeemed).
@@ -217,15 +267,17 @@ async function browsePair() {
   return { ...await frame(), pairingCode:code, relayAddress:output.match(/localhost:\d+/)?.[0] || "localhost:19988" };
 }
 async function frame() {
-  if (chromeTab || chromeDetached) return { storeUrl, enabled, revision, activity:"", choices:[], image:null,
+  if (chromeTab || chromeDetached) return { storeUrl, enabled, revision, navigation, activity:"", choices:[], image:null,
     url:chromeTab?.url || "", chrome:chromeTab ? "connected" : "disconnected" };
   const visible = page && !page.isClosed();
-  const image = visible ? (await page.screenshot({ type: "jpeg", quality: 65, timeout: 5000 })).toString("base64") : null;
+  // Stamp before sampling: a change during capture must invalidate this frame.
+  const capturedRevision = await currentRevision();
+  const image = visible ? (await page.screenshot({ type: "jpeg", quality: 65, caret: "initial", timeout: 5000 })).toString("base64") : null;
   const choices = visible ? await page.evaluate(() => {
     const el = document.activeElement;
     return el instanceof HTMLSelectElement ? Array.from(el.options, opt => ({ label: opt.label, value: opt.value, selected: opt.selected })) : [];
   }) : [];
-  return { storeUrl, enabled, activity: "", revision, url: visible ? page.url() : "", image, choices };
+  return { storeUrl, enabled, activity: "", revision: capturedRevision, navigation, url: visible ? page.url() : "", image, choices };
 }
 function makeServer() {
   const server = new McpServer({ name: "thingmaker-web", version: "1.0.0" });
@@ -237,15 +289,15 @@ function makeServer() {
       return { content: typeof result === "string" ? [{ type: "text", text: result }] : result };
     }));
   }
-  const searchSchema = legacySearch?.webSearchSchema ?? {
+  const searchSchema = {
     query: z.string().min(1), site: z.string().optional(), lang: z.string().optional(),
     freshness: z.enum(["day","week","month","year"]).optional(), max_results: z.number().int().min(1).max(20).optional(),
   };
   tool("web_search", "Search for sources independently of the shared tab. Verify time-sensitive facts with web_read. If results are unrelated, read a known authoritative URL or public data API directly.", searchSchema,
-    args => portable ? withResearchPage(source => browserSearch(source, args)) : legacySearch.handleWebSearch(args), research);
+    args => withResearchPage(source => browserSearch(source, args)), research);
   const target = { url: z.string().optional(), result_id: z.string().optional() };
   function urlFor(args) {
-    const url = args.result_id ? (portable ? results.get(args.result_id) : legacyIndex.resultStore.resolve(args.result_id)?.url) : args.url;
+    const url = args.result_id ? results.get(args.result_id) : args.url;
     if (!url) throw Error("Supply a URL or a current search result_id");
     return httpUrl(url);
   }
@@ -256,36 +308,30 @@ function makeServer() {
   };
   tool("web_read", "Read a source URL or search result in isolation, including public JSON APIs. For a weather forecast, you can read api.open-meteo.com/v1/forecast using latitude, longitude, daily=precipitation_probability_max and the local timezone. Check the returned dates. Request a screenshot when text is insufficient.", readTarget, async args => {
     const url = urlFor(args);
-    const legacy = () => legacyRead.handleWebRead({ url, summarize: false, max_tokens: 4000 });
     if (args.scroll_y !== undefined && !args.screenshot) throw Error("scroll_y requires screenshot");
     if (/\.pdf(?:$|[?#])/i.test(url)) {
       if (args.screenshot) throw Error("Screenshots are available for web pages. Read this PDF as text.");
-      return portable ? readPdf(url) : legacy();
+      return readPdf(url);
     }
-    try {
-      const result = await withResearchPage(async source => {
-        await source.goto(url, { waitUntil: "domcontentloaded", timeout: 18000 });
-        // Give client-rendered pages time to fetch their content, even when
-        // they initially display a loading label. Long-polling sites are bounded.
-        await source.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => {});
-        if (args.screenshot) {
-          if (args.scroll_y) await source.evaluate(y => window.scrollTo({ top: y, behavior: "instant" }), args.scroll_y);
-          const image = await source.screenshot({ type: "png", timeout: 5000 });
-          return [
-            { type: "text", text: source.url() },
-            { type: "image", mimeType: "image/png", data: image.toString("base64") },
-          ];
-        }
-        await source.waitForFunction(() => document.body?.innerText.trim(), null, { timeout: 3000 }).catch(() => {});
-        const body = (await source.locator("body").innerText()).trim();
-        return body && source.url()+"\n"+body.slice(0, 24000);
-      });
-      if (result) return result;
-      if (portable) throw Error("No readable text on this page. Try web_read with screenshot enabled.");
-    } catch (error) {
-      if (portable || args.screenshot) throw error;
-    }
-    return legacy();
+    const result = await withResearchPage(async source => {
+      await source.goto(url, { waitUntil: "domcontentloaded", timeout: 18000 });
+      // Give client-rendered pages time to fetch their content, even when
+      // they initially display a loading label. Long-polling sites are bounded.
+      await source.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => {});
+      if (args.screenshot) {
+        if (args.scroll_y) await source.evaluate(y => window.scrollTo({ top: y, behavior: "instant" }), args.scroll_y);
+        const image = await source.screenshot({ type: "png", timeout: 5000 });
+        return [
+          { type: "text", text: source.url() },
+          { type: "image", mimeType: "image/png", data: image.toString("base64") },
+        ];
+      }
+      await source.waitForFunction(() => document.body?.innerText.trim(), null, { timeout: 3000 }).catch(() => {});
+      const body = (await source.locator("body").innerText()).trim();
+      return body && source.url()+"\n"+body.slice(0, 24000);
+    });
+    if (result) return result;
+    throw Error("No readable text on this page. Try web_read with screenshot enabled.");
   }, research);
   tool("web_open", "Navigate the shared Web tab. Supply a URL or search result_id.", target, async args => {
     if (chromeTab) return chromeCommand({kind:"open", url:urlFor(args)});
@@ -302,6 +348,9 @@ function makeServer() {
     if (!(chromeTab && ref) && (!role || name === undefined)) throw Error("Supply the exact role and name from web_page.");
     if (chromeTab) return chromeCommand({kind:"act", action, ref, role, name, value});
     if (!page) throw Error("Open a page first");
+    // The agent can change a form property without a DOM mutation. Invalidate
+    // before dispatch so even a partially applied action invalidates stale input.
+    revision++; navigation++;
     const element = page.getByRole(role, { name, exact: true });
     if (action === "click") await element.click();
     else if (action === "fill") await element.fill(value);
@@ -311,6 +360,21 @@ function makeServer() {
   });
   return server;
 }
+// Generate discovery metadata from the same SDK registrations used to run the tools.
+if (process.argv.includes("--print-tool-catalog")) {
+  const { Client } = dep("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = dep("@modelcontextprotocol/sdk/inMemory.js");
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const server = makeServer();
+  const client = new Client({name:"packager",version:"1"});
+  await server.connect(serverSide);
+  await client.connect(clientSide);
+  console.log(JSON.stringify(await client.listTools()));
+  await client.close();
+  await server.close();
+  process.exit(0);
+}
+
 const http = createServer(async (req, res) => {
   if (req.headers.origin || req.headers.authorization !== "Bearer "+token || req.url !== "/mcp") {
     res.writeHead(403).end(); return;
@@ -335,9 +399,12 @@ async function desktop(cmd) {
   if (cmd.kind === "attachBrowse" && enabled && !chromeTab) {
     const tab = (await lentTabs()).find(t => t.key === cmd.key);
     if (!tab) throw Error("Lend the tab using the Browse toolbar button first.");
-    chromeTab = tab;
+    const url = new URL(httpUrl(tab.url));
+    if (!sameOrigin(cmd.url, url.origin)) throw Error("The tab changed sites. Refresh the list and choose it again.");
+    await publicAddress(url.hostname);
+    chromeTab = {...tab, origin:url.origin};
     chromeDetached = false;
-    revision++;
+    revision++; navigation++;
     return frame();
   }
   if (cmd.kind === "unshare") {
@@ -347,6 +414,7 @@ async function desktop(cmd) {
   }
   if (chromeTab || chromeDetached) {
     if (cmd.kind !== "frame") throw Error("Use Chrome to interact with the shared tab.");
+    if (chromeTab) await requireLentTab().catch(() => {});
     return frame();
   }
   if (cmd.kind === "enable") enabled = true;
@@ -355,7 +423,15 @@ async function desktop(cmd) {
     if (cmd.kind === "open") await open(cmd.url);
     else if (cmd.kind === "search") await open(searchUrl(cmd.query));
     else {
-      if (!page || cmd.revision !== revision) throw Error("Page changed. Try again on the current frame.");
+      if (!page) throw Error("Page changed. Try again on the current frame.");
+      // Any input must be for the page the person saw: after a navigation,
+      // typed text would otherwise land on another page or site.
+      if (cmd.navigation !== navigation) throw Error("Page changed. Try again on the current frame.");
+      // A click lands where the frame showed something, so it must be the
+      // frame the person saw. Keys, text and a menu choice go to what has
+      // focus, and typing changes the page itself, so small changes to the
+      // page don't refuse them.
+      if ((cmd.kind === "click" || cmd.kind === "scroll") && cmd.revision !== await currentRevision()) throw Error("Page changed. Try again on the current frame.");
       if (cmd.kind === "click") await page.mouse.click(cmd.x, cmd.y);
       else if (cmd.kind === "scroll") { await page.mouse.move(cmd.x, cmd.y); await page.mouse.wheel(0,cmd.dy); }
       else if (cmd.kind === "key") await page.keyboard.press(cmd.key);

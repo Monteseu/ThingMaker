@@ -11,7 +11,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { EMPTY_COMBO, PROVIDER_LABELS, asConfigOptions, isEffortOption, type Combo, type OrchestratorChoice, type Provider, type TeamPreset, type WorkerSlot } from "@thingmaker/contracts";
-import { useStore } from "../store";
+import { switchesSession, useStore } from "../store";
 import { hasConversation, presetMatches, teamSummary, tidyCombo } from "../team";
 import { closestRole, modelName, type Catalogs } from "../teamRoles";
 import { ProviderLogo } from "./ProviderLogo";
@@ -163,9 +163,10 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
 
   const apply = async (preset: TeamPreset) => {
     setOpen(false);
-    await saveTeam(sessionId, tidyCombo(preset.combo));
+    const combo = tidyCombo(preset.combo);
+    await saveTeam(sessionId, combo);
     const lead = preset.orchestrator;
-    if (lead.provider !== provider || (lead.provider === "local" && lead.model?.startsWith("@agent/"))) {
+    if (switchesSession(session, lead, combo)) {
       setPendingProvider(sessionId, { provider: lead.provider, ...(lead.resources ? { resources: lead.resources } : {}), ...(lead.model ? { model: lead.model } : {}), ...(lead.effort ? { effort: lead.effort } : {}) });
       return;
     }
@@ -173,7 +174,7 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
     const options = asConfigOptions(session.snapshot.configOptions);
     const model = options.find((option) => option.configId === "model");
     const effort = options.find((option) => isEffortOption(option.configId));
-    if (model && lead.model && lead.model !== model.currentValue) await setConfigOption(sessionId, model.configId, lead.model);
+    if (!lead.model?.startsWith("@agent/") && model && lead.model && lead.model !== model.currentValue) await setConfigOption(sessionId, model.configId, lead.model);
     if (effort && lead.effort && lead.effort !== effort.currentValue) await setConfigOption(sessionId, effort.configId, lead.effort);
   };
 
@@ -193,8 +194,8 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
         title={unset ? t("Work with a team in this session") : t("Team: {summary}", { summary: teamSummary(team) })}
         type="button"
       >
-        {unset ? t("Set team") : t("team: {label}", { label })}
-        {running > 0 ? ` · ${t("{count} working", { count: running })}` : ""}
+        <span className="team-chip-label">{unset ? t("Set team") : t("team: {label}", { label })}</span>
+        {running > 0 && <span>· {t("{count} working", { count: running })}</span>}
         <IconChevron open size={11} />
       </button>
       {open && (

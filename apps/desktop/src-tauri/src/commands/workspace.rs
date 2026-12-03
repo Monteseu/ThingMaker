@@ -74,7 +74,7 @@ fn summarize_mcp(path: &Path) -> (Vec<String>, bool) {
     (servers, executable)
 }
 
-fn inspect_sources(root: &Path) -> (Vec<ConfigSource>, String) {
+pub(crate) fn inspect_sources(root: &Path) -> (Vec<ConfigSource>, String) {
     let mut hasher = blake3::Hasher::new();
     let mut sources = Vec::new();
     // What an agent executes or obeys when it starts in this root: MCP
@@ -242,7 +242,12 @@ pub fn workspace_remove(workspace_id: String, state: State<'_, AppState>) -> Com
             live.len()
         )));
     }
-    state.with_storage(|s| s.workspace_delete(&workspace_id)).map_err(storage_error)
+    state.with_storage(|s| s.workspace_delete(&workspace_id)).map_err(storage_error)?;
+    // The continuity archives are desktop records of this workspace too.
+    if let Err(error) = super::continuity::forget_workspace(&state, std::path::Path::new(&record.canonical_root)) {
+        tracing::warn!(error = %error.message, "a forgotten workspace's continuity archives were not removed");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]

@@ -67,8 +67,9 @@ pub enum Provider {
     #[default]
     Claude,
     Codex,
-    /// Antigravity's `agy`: a worker or a plain session, never an
-    /// orchestrator (it cannot take a session's own MCP server).
+    /// Antigravity's `agy`: a worker or a plain session on its stream-json
+    /// mode, and an orchestrator on native `agy acp`, the only mode that
+    /// takes a session's own MCP server.
     Gemini,
     /// Models in Ollama on this computer: free, and private.
     Local,
@@ -78,9 +79,24 @@ impl Provider {
     pub const ALL: [Provider; 4] = [Provider::Claude, Provider::Codex, Provider::Gemini, Provider::Local];
 
     /// Whether a session on this provider can lead a team: it has to take
-    /// the session's own `team` MCP server.
+    /// the session's own `team` MCP server. Gemini takes one only over
+    /// native `agy acp`, which is what a Gemini session that leads a team is
+    /// opened on.
     pub fn can_orchestrate(self) -> bool {
+        true
+    }
+
+    /// Whether a worker on this provider is handed its own reduced `team`
+    /// server. A Gemini worker is not: it stays on the stream-json bridge,
+    /// which cannot forward one, and takes part in the agent chat through
+    /// its replies instead (`TEAM_CHAT` lines). The two are never both given.
+    pub fn worker_team_server(self) -> bool {
         !matches!(self, Self::Gemini)
+    }
+
+    /// Big Thing's policy/schema remains separate from ordinary team leadership.
+    pub fn can_lead_goal(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Local)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -115,6 +131,10 @@ impl Provider {
         }
     }
 }
+
+/// Turns Claude Code's Artifact tool on in an SDK session, where it is off
+/// by default.
+pub const CLAUDE_ARTIFACT_ENV: &str = "CLAUDE_CODE_ARTIFACT";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentLaunch {
@@ -240,22 +260,31 @@ impl AgentLaunch {
 
     /// Variables this provider's program needs set beyond the documented
     /// profile: Codex's `CODEX_HOME` for an account that is not the default,
-    /// and a Local Models session's own (see `agents::local`).
+    /// Claude's account folder and Artifact switch, and a Local Models
+    /// session's own (see `agents::local`).
     pub fn environment(&self) -> Vec<(String, String)> {
         match self {
             Self::Claude(options) => match &options.local {
                 Some(local) if options.opencode => local::opencode::environment(local, options),
                 Some(local) => {
                     let mut env = local.environment();
-                    if options.resources.is_some() {
+                    if options.resources.as_ref().is_some_and(|(skills, mcps)| !skills.is_empty() || !mcps.is_empty()) {
                         env.retain(|(key, _)| key != "CLAUDE_CODE_SIMPLE");
                         env.push(("CLAUDE_CODE_SIMPLE".into(), "0".into()));
                     }
                     env
                 },
-                None => options.config_dir.iter().map(|dir| ("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned())).collect(),
+                None => {
+                    let mut env: Vec<(String, String)> = options.config_dir.iter().map(|dir| ("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned())).collect();
+                    // Claude Code withholds its Artifact tool from SDK
+                    // sessions ("sdk_default_off") unless this is set. The
+                    // person's own settings and their org's policy still
+                    // decide after it.
+                    env.push((CLAUDE_ARTIFACT_ENV.into(), "1".into()));
+                    env
+                },
             },
-            Self::Gemini(_) => vec![(gemini::launch::DISABLE_AUTO_UPDATE.to_string(), "1".to_string())],
+            Self::Gemini(options) => gemini::launch::account_environment(options.account_home.as_deref()),
             Self::Codex(options) => {
                 let mut env = Vec::new();
                 if let Some(home) = &options.codex_home {
@@ -308,5 +337,17 @@ mod tests {
         assert_eq!(resumed.arguments(), ["adapter.js"]);
         assert_eq!(resumed.provider(), Provider::Claude);
         assert_eq!(resumed.root(), Path::new("/work"));
+    }
+
+    #[test]
+    fn a_claude_session_turns_the_artifact_tool_on() {
+        let mut options = ClaudeLaunchOptions::new("/work", "/usr/bin/node", vec!["adapter.js".into()]);
+        let env: std::collections::HashMap<_, _> = AgentLaunch::Claude(options.clone()).environment().into_iter().collect();
+        assert_eq!(env[CLAUDE_ARTIFACT_ENV], "1", "Claude Code withholds it from SDK sessions otherwise");
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
+        options.config_dir = Some("/accounts/work".into());
+        let env: std::collections::HashMap<_, _> = AgentLaunch::Claude(options).environment().into_iter().collect();
+        assert_eq!(env[CLAUDE_ARTIFACT_ENV], "1");
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], "/accounts/work");
     }
 }

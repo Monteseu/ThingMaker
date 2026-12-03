@@ -12,7 +12,8 @@ vi.mock("./ipc", () => ({
   api: new Proxy(calls.api, { get: (target, key: string) => (target[key] ??= vi.fn(async () => undefined)) }),
 }));
 import { api } from "./ipc";
-import { useStore } from "./store";
+import { switchesSession, useStore } from "./store";
+import { emptyProjection } from "./projection";
 import { freeNotPrivate, isLocalChat } from "./localModels";
 import { suggestModel } from "./teamRoles";
 import { LocalModelsCard } from "./components/LocalModelsCard";
@@ -215,6 +216,25 @@ describe("a local chat", () => {
     expect(useStore.getState().pendingProvider.s1).toBeUndefined();
   });
 
+  it("continues with Codex when it is the only available agent", async () => {
+    const id = "@agent/@codex/qwen3:8b";
+    useStore.setState({ sessions: { s1: { snapshot: { provider:"local", capabilities:{ agentName:"thingmaker-local-chat" } } } },
+      providerModels: { local: [model(id,"qwen3:8b · Codex","Agent")] }, pendingProvider: {} } as never);
+    vi.mocked(api.confirmDialog).mockResolvedValue(true);
+    const options = [{ id:"model", name:"Model", category:"model", type:"select", currentValue:"qwen3:8b", options:[] }];
+    render(<LocalBadge configOptions={options} localChat sessionId="s1" />);
+    fireEvent.click(screen.getByRole("button", { name:"Continue as an agent" }));
+    await waitFor(() => expect(useStore.getState().pendingProvider.s1?.model).toBe(id));
+  });
+
+  it("reuses a local agent with the same model and resources", () => {
+    const choice = { provider: "local" as const, model: "@agent/@codex/qwen", resources: { skills: ["b","a"], mcps: [] } };
+    const session = { snapshot: { provider: "local" as const }, localSetup: choice };
+    expect(switchesSession(session, { ...choice, resources: { skills:["a","b"], mcps:[] } })).toBe(false);
+    expect(switchesSession(session, { ...choice, model:"@agent/qwen" })).toBe(true);
+    expect(switchesSession(session, { ...choice, resources: { skills:[], mcps:[] } })).toBe(true);
+  });
+
   it("offers no agent when its model cannot use tools", () => {
     const options = [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "llama3.1:8b", options: [] }];
     render(<LocalBadge configOptions={options} localChat sessionId="s1" />);
@@ -233,14 +253,21 @@ describe("suggested helpers", () => {
 
 describe("starting a local session", () => {
   it("opens on the model the chip shows when none was picked", async () => {
+    const projection = emptyProjection();
+    projection.attachment = "attached";
+    projection.process = "ready";
     useStore.setState({
-      sessions: { s1: { workspaceId: "w1", handle: { id: "s1" }, snapshot: { provider: "claude" }, projection: { cards: [] }, inFlightRequestId: null } },
+      sessions: { s1: { workspaceId: "w1", handle: { id: "s1", attachmentGeneration: "1" }, snapshot: { provider: "claude", agentSessionId: "agent-old", accountId: "default", foreground: "idle", autonomousTurns: [], detachedCalls: {} }, projection, inFlightRequestId: null } },
       pendingProvider: { s1: { provider: "local" } },
       drafts: { s1: "Hi" },
       attachments: {},
       mentions: {},
       teams: {},
+      sideBrief: {}, continuations: {},
     } as never);
+    vi.mocked(api.sessionSnapshot).mockResolvedValue(useStore.getState().sessions.s1!.snapshot);
+    vi.mocked(api.delegationJobs).mockResolvedValue([]);
+    vi.mocked(api.odysseyForSession).mockResolvedValue(null);
     vi.mocked(api.sessionOpen).mockRejectedValue(new Error("stop here"));
     await useStore.getState().continueOnProvider("s1");
     expect(api.sessionOpen).toHaveBeenCalledWith(expect.objectContaining({ provider: "local", model: "@chat/llama3.1:8b" }));

@@ -11,6 +11,7 @@ import {
   CLAUDE_ORCHESTRATOR_MODEL,
   PROVIDER_LABELS,
   PROVIDERS,
+  isLocalImageModel,
   type CleanupCandidate,
   type ClaudeModelChoice,
   type KeepAwakeStatus,
@@ -23,6 +24,8 @@ import { useStore, basenameOf, type SettingsTab } from "../store";
 import { api } from "../ipc";
 import { redactText } from "../redact";
 import { chooseLanguage, languageChoice, t, type LanguageChoice } from "../i18n";
+import { ContinuitySettings } from "./ContinuitySettings";
+import { VoiceSettings } from "./VoiceSettings";
 import { PhoneSection } from "./PhoneSection";
 import { IntegrationsSettings } from "./IntegrationsPanel";
 import { ProviderMark } from "./ProviderMark";
@@ -43,6 +46,7 @@ const TABS = (): { id: SettingsTab; label: string; desktopOnly?: boolean }[] => 
   { id: "integrations", label: t("Integrations"), desktopOnly: true },
   { id: "phone", label: t("Phone"), desktopOnly: true },
   { id: "data", label: t("Data"), desktopOnly: true },
+  { id: "continuity", label: t("Continuity"), desktopOnly: true },
 ];
 
 /**
@@ -102,7 +106,9 @@ export function SettingsPanel() {
         </nav>
       </div>
       <div className="settings-content" role="tabpanel">
-        {tab === "integrations" ? (
+        {tab === "continuity" ? (
+          <ContinuitySettings />
+        ) : tab === "integrations" ? (
           <IntegrationsSettings />
         ) : tab === "phone" ? (
           <PhoneSection />
@@ -177,6 +183,20 @@ function GeneralTab({ settings, update }: TabProps) {
             </SettingRow>
           </>
         )}
+      </SettingGroup>
+
+      <SettingGroup title={t("Session list")}>
+        <SettingRow hint={t("A project changed from its right-click menu keeps its own choice")} name={t("Where new sessions appear")}>
+          <Select
+            choices={[
+              { value: "end", label: t("At the end") },
+              { value: "top", label: t("At the top") },
+            ]}
+            label={t("Where new sessions appear")}
+            onChange={(value) => void setUiPrefs({ newSessionsAtTop: value === "top" })}
+            value={uiPrefs.newSessionsAtTop ? "top" : "end"}
+          />
+        </SettingRow>
       </SettingGroup>
 
       <SettingGroup title={t("While agents work")}>
@@ -284,7 +304,7 @@ function ChatTab({ settings, update }: TabProps) {
   const suggestionChoices: Choice<string>[] = [{ value: "", label: t("Off") }];
   for (const provider of ready) {
     for (const model of catalogs[provider] ?? []) {
-      if (provider === "local" && model.id.startsWith("@agent/")) continue;
+      if (provider === "local" && (model.id.startsWith("@agent/") || isLocalImageModel(model.id))) continue;
       suggestionChoices.push({ value: `${provider}::${model.id}`, label: `${PROVIDER_LABELS[provider]} · ${model.name}`, ...(model.needsCredits ? { hint: t("uses credits") } : {}) });
     }
   }
@@ -333,6 +353,7 @@ function ChatTab({ settings, update }: TabProps) {
         </SettingRow>
       </SettingGroup>
 
+      <VoiceSettings settings={settings} update={update} modelChoices={suggestionChoices} />
       <SettingGroup>
         <Fold name={t("Keyboard shortcuts")}>
           <div className="set-shortcuts">
@@ -584,6 +605,47 @@ function NotificationsTab({ settings, update }: TabProps) {
               );
             })}
           </Fold>
+        </SettingGroup>
+      )}
+
+      {!IS_REMOTE && (
+        <SettingGroup title={t("Crew")}>
+          <SettingRow
+            info={t("A small window that stays on top of other apps and shows every session at a glance. Click a session in it to open it here.")}
+            name={t("Desktop widget")}
+          >
+            <Select
+              choices={[
+                { value: "off", label: t("Off") },
+                { value: "needs", label: t("When something needs you") },
+                { value: "always", label: t("Always on top") },
+              ]}
+              label={t("Desktop widget")}
+              onChange={(crewWidget) => update({ crewWidget })}
+              value={settings.crewWidget ?? "off"}
+            />
+          </SettingRow>
+          {(settings.crewWidget ?? "off") !== "off" && (
+            <SettingRow info={t("Drag its header anywhere; it stays where you leave it. Choosing a corner here puts it back.")} name={t("Corner")} sub>
+              <Select
+                choices={[
+                  { value: "top_right", label: t("Top right") },
+                  { value: "bottom_right", label: t("Bottom right") },
+                  { value: "top_left", label: t("Top left") },
+                  { value: "bottom_left", label: t("Bottom left") },
+                ]}
+                label={t("Corner")}
+                onChange={(crewWidgetCorner) => update({ crewWidgetCorner })}
+                value={settings.crewWidgetCorner ?? "top_right"}
+              />
+              <button className="set-link" onClick={() => void api.crewWidgetReset().catch(() => undefined)} type="button">
+                {t("Put it back")}
+              </button>
+            </SettingRow>
+          )}
+          <SettingRow hint={quiet ? t("Silent during quiet hours") : undefined} name={t("Chime when a session needs you or finishes")}>
+            <Switch checked={settings.crewChime !== false} label={t("Chime when a session needs you or finishes")} onChange={(crewChime) => update({ crewChime })} />
+          </SettingRow>
         </SettingGroup>
       )}
     </>

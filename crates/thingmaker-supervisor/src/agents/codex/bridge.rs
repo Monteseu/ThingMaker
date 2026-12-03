@@ -490,14 +490,12 @@ fn mcp_config(servers: Option<&Value>) -> Option<Value> {
     for server in servers {
         let Some(name) = server.get("name").and_then(Value::as_str) else { continue };
         let entry = if let Some(url) = server.get("url").and_then(Value::as_str) {
-            let mut http = json!({ "url": url });
-            if let Some(headers) = server.get("headers").and_then(Value::as_array) {
-                let headers: Map<String, Value> = headers.iter().filter_map(|pair| {
-                    Some((pair.get("name")?.as_str()?.to_string(), Value::String(pair.get("value")?.as_str()?.to_string())))
-                }).collect();
-                http["http_headers"] = Value::Object(headers);
-            }
-            http
+            let headers: Map<String, Value> = server["headers"].as_array().into_iter().flatten()
+                .filter_map(|pair| Some((pair["name"].as_str()?.to_owned(), pair["value"].as_str()?.into())))
+                .collect();
+            json!({ "url": url, "http_headers": headers,
+                "startup_timeout_sec": server.get("startup_timeout_sec").cloned().unwrap_or(json!(30)),
+                "tool_timeout_sec": server.get("tool_timeout_sec").cloned().unwrap_or(json!(SESSION_TOOL_TIMEOUT_SECS)) })
         } else {
             let env: Map<String, Value> = server
                 .get("env")
@@ -1010,6 +1008,11 @@ mod tests {
         let config = mcp_config(Some(&json!([{"name": "thingmaker", "command": "/bin/thingmaker-mcp", "args": ["--session", "s"], "env": [{"name": "TOKEN", "value": "t"}]}]))).unwrap();
         assert_eq!(config["mcp_servers.thingmaker"]["command"], "/bin/thingmaker-mcp");
         assert_eq!(config["mcp_servers.thingmaker"]["env"]["TOKEN"], "t");
+        let http = mcp_config(Some(&json!([{"name":"relay","url":"http://localhost/mcp",
+            "headers":[{"name":"Authorization","value":"Bearer test"}]}]))).unwrap();
+        assert_eq!(http["mcp_servers.relay"]["http_headers"]["Authorization"], "Bearer test");
+        assert_eq!(http["mcp_servers.relay"]["startup_timeout_sec"], 30);
+        assert_eq!(http["mcp_servers.relay"]["tool_timeout_sec"], SESSION_TOOL_TIMEOUT_SECS);
         assert_eq!(mcp_config(Some(&json!([]))), None);
         let web = mcp_config(Some(&json!([{"name":"thingmaker-web","url":"http://127.0.0.1:1234/mcp",
             "headers":[{"name":"Authorization","value":"Bearer local-test"}]}]))).unwrap();

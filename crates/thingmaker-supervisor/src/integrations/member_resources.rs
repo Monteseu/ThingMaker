@@ -7,7 +7,16 @@ use serde_json::{Map, Value, json};
 
 use crate::{DesktopError, storage::content_hash};
 
+#[cfg(windows)]
+mod windows_stdio;
+mod bundled;
+mod imported;
+mod plugins;
 mod skill_dependencies;
+mod skill_links;
+pub use bundled::install as install_bundled_skills;
+pub use imported::{ImportStatus, PROVIDERS as IMPORT_PROVIDERS};
+pub use skill_links::expand_skills;
 pub use skill_dependencies::McpDependency;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,9 +26,17 @@ pub use skill_dependencies::McpDependency;
 pub struct ResourceSelection {
     pub skills: Vec<String>,
     pub mcps: Vec<String>,
+    /// Also load the skills the selected ones refer to (see `skill_links`).
+    /// Absent means no, and is stored as absent: a team saved before this
+    /// existed loads exactly what it selected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub referenced_skills: bool,
+    /// Referenced skills the person took out again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_skills: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceEntry {
     pub id: String,
@@ -35,6 +52,15 @@ pub struct ResourceEntry {
     pub target: Option<String>,
     pub mcp_dependencies: Vec<McpDependency>,
     pub dependency_notes: Vec<String>,
+    /// Ids of the skills this skill refers to (direct only; see `skill_links`).
+    /// Shown in the selector; loaded only when the selection asks for it.
+    pub skill_dependencies: Vec<String>,
+    /// Whose skill or server this is: claude, codex, gemini or thingmaker.
+    pub provider: Option<String>,
+    /// The ThingMaker skill this one is a word-for-word copy of. Both stay
+    /// selectable; a member given both loads it once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<String>,
     #[serde(skip)]
     runtime_name: String,
     #[serde(skip)]
@@ -43,8 +69,27 @@ pub struct ResourceEntry {
     revision: String,
     #[serde(skip)]
     skill_path: Option<PathBuf>,
+    /// Hash of the SKILL.md this entry was read from.
+    #[serde(skip)]
+    skill_hash: String,
+    /// The skill's folder name where its provider keeps it: the name Claude
+    /// Code's settings know a skill of its own by, whatever its frontmatter
+    /// says and wherever a copy of it lives.
+    #[serde(skip)]
+    folder: String,
     #[serde(skip)]
     bridge_skill: bool,
+    /// Listed from a plugin Claude Code did not install itself: it never
+    /// takes a name from a definition listed before it.
+    #[serde(skip)]
+    yields: bool,
+    /// The plugin a skill came from, by its short name.
+    #[serde(skip)]
+    plugin: Option<String>,
+    /// What an import copies to keep a skill working: its plugin's root, or
+    /// the skill's own folder.
+    #[serde(skip)]
+    unit_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,19 +97,55 @@ pub struct ResourceEntry {
 pub struct ResourceCatalog {
     pub entries: Vec<ResourceEntry>,
     pub notes: Vec<String>,
+    /// Which providers' skills are imported copies.
+    pub imports: Vec<ImportStatus>,
+    /// Where those copies are kept.
+    #[serde(skip)]
+    imports_root: PathBuf,
+    #[serde(skip)]
+    local_only: bool,
+}
+
+fn local_endpoint(config: &Value) -> bool {
+    match config.get("url") {
+        None => config["command"].is_string(),
+        Some(endpoint) => endpoint.as_str().and_then(|url| reqwest::Url::parse(url).ok()).is_some_and(|url|
+            matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host|
+                host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))),
+    }
 }
 
 impl ResourceCatalog {
     pub fn local_only(mut self) -> Self {
-        for entry in self.entries.iter_mut().filter(|entry| entry.available && entry.kind == "mcp") {
-            if let Some(endpoint) = entry.config["url"].as_str()
-                && let Ok(url) = reqwest::Url::parse(endpoint)
-                && !url.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
-            {
+        self.local_only = true;
+        // The built-in Web connection has no definition here: its loopback,
+        // token-protected endpoint is created per session by `web::prepare`.
+        // Nor the Local images one, which runs on this computer by nature.
+        for entry in self.entries.iter_mut().filter(|entry| entry.available && entry.kind == "mcp" && entry.id != BUILTIN_WEB && entry.id != BUILTIN_IMAGES) {
+            if !local_endpoint(&entry.config) {
                 entry.available = false;
                 entry.problem = Some("Local agents can only reach MCP servers on this computer".into());
             }
         }
+        self
+    }
+
+    /// Adds the built-in Local images connection where this computer can make
+    /// pictures at all: available once image generation is set up, else with
+    /// what is missing.
+    pub fn with_local_images(mut self, ready: Result<(), String>) -> Self {
+        if crate::agents::local::images::unsupported_reason().is_some() || self.entries.iter().any(|entry| entry.id == BUILTIN_IMAGES) {
+            return self;
+        }
+        self.entries.push(ResourceEntry {
+            id: BUILTIN_IMAGES.into(), name: "Local images".into(), kind: "mcp".into(),
+            description: "Let this agent make pictures on this computer with your local image models. Free and offline.".into(),
+            group: "builtin".into(), available: ready.is_ok(), problem: ready.err(), source: "ThingMaker".into(),
+            target: None, mcp_dependencies: vec![], dependency_notes: vec![],
+            runtime_name: crate::agents::local::images_mcp::SERVER_NAME.into(), config: Value::Null, revision: "1".into(),
+            provider: Some("thingmaker".into()), ..Default::default()
+        });
+        self.entries.sort_by(|a, b| a.id.cmp(&b.id));
         self
     }
 
@@ -79,6 +160,12 @@ impl ResourceCatalog {
         }
         self
     }
+}
+
+/// One ordinary folder name. Joined to a folder it stays inside it: no
+/// separators, no `..`, and no `C:name`, which Windows reads as another drive.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
 
 fn read(path: &Path) -> Result<Value, DesktopError> {
@@ -115,8 +202,8 @@ fn add_skills(out: &mut Vec<ResourceEntry>, directory: &Path, group: &str, prefi
         out.push(ResourceEntry { id: format!("skill:{prefix}:{name}"), kind: "skill".into(), name: runtime_name.clone(),
             description: description(&text, front.description), group: group.into(), available: enabled && !disabled,
             problem: if !enabled { Some("Plugin disabled for this project".into()) } else { disabled.then(|| "Manual-only or forked skill; not supported by the member pilot".into()) }, runtime_name, config: Value::Null,
-            revision: format!("{}:{revision}", file.display()), source: if plugin.is_some() { "plugin".into() } else { ".claude/skills".into() },
-            skill_path: Some(file), bridge_skill: false, target: None, mcp_dependencies: Vec::new(), dependency_notes: Vec::new() });
+            revision: format!("{}:{revision}", file.display()), skill_hash: revision, source: if plugin.is_some() { "plugin".into() } else { ".claude/skills".into() },
+            plugin: plugin.map(str::to_string), unit_root: Some(directory.clone()), skill_path: Some(file), folder: name, ..Default::default() });
     }
 }
 
@@ -136,7 +223,7 @@ fn add_mcps(out: &mut Vec<ResourceEntry>, value: &Value, group: &str, prefix: &s
             // public catalog: only the program or the host, in `target`.
             description: "MCP server".into(), group: group.into(), available, target: server_target(&config),
             problem: (!available).then(|| "Server disabled or unsupported transport".into()), runtime_name,
-            revision: content_hash(serde_json::to_string(&config).unwrap_or_default().as_bytes()), config, source: if plugin.is_some() { "plugin".into() } else { ".claude".into() }, skill_path: None, bridge_skill: false, mcp_dependencies: Vec::new(), dependency_notes: Vec::new() });
+            revision: content_hash(serde_json::to_string(&config).unwrap_or_default().as_bytes()), config, source: if plugin.is_some() { "plugin".into() } else { ".claude".into() }, ..Default::default() });
     }
 }
 
@@ -229,11 +316,47 @@ fn add_codex_mcps(out: &mut Vec<ResourceEntry>, file: &Path, group: &str, prefix
 
 /// Account config directory, plus the project the member will work in. Project
 /// identifiers deliberately omit absolute paths so exported templates can move.
+/// One plugin's skills and MCP servers: its default `skills/` folder and
+/// `.mcp.json`, plus whatever its manifest lists.
+fn add_plugin(out: &mut Vec<ResourceEntry>, path: &Path, manifest: &Value, id: &str, group: &str, name: &str, enabled: bool) -> Result<(), DesktopError> {
+    let start = out.len();
+    if path.join("SKILL.md").is_file() { add_skills(out, path, group, id, Some(name), enabled); }
+    add_skills(out, &path.join("skills"), group, id, Some(name), enabled);
+    if let Some(paths) = manifest.get("skills") {
+        for custom in paths.as_array().cloned().unwrap_or_else(|| vec![paths.clone()]) {
+            if let Some(custom) = custom.as_str() { add_skills(out, &path.join(custom), group, id, Some(name), enabled); }
+        }
+    }
+    add_mcps(out, &read(&path.join(".mcp.json"))?, group, id, Some(name), enabled, Some(path));
+    if let Some(custom) = manifest.get("mcpServers") {
+        if custom.is_object() { add_mcps(out, custom, group, id, Some(name), enabled, Some(path)); }
+        else {
+            for custom in custom.as_array().cloned().unwrap_or_else(|| vec![custom.clone()]) {
+                if let Some(custom) = custom.as_str() { add_mcps(out, &read(&path.join(custom))?, group, id, Some(name), enabled, Some(path)); }
+            }
+        }
+    }
+    // Plugin skills reach shared files through the plugin's root.
+    for entry in out[start..].iter_mut().filter(|entry| entry.kind == "skill") { entry.unit_root = Some(path.to_path_buf()); }
+    Ok(())
+}
+
 pub fn catalog(home: &Path, config_dir: &Path, root: Option<&Path>) -> Result<ResourceCatalog, DesktopError> {
     catalog_with_homes(home, config_dir, &home.join(".codex"), root)
 }
 
 pub fn catalog_with_homes(home: &Path, config_dir: &Path, codex_home: &Path, root: Option<&Path>) -> Result<ResourceCatalog, DesktopError> {
+    build(home, config_dir, codex_home, root, None)
+}
+
+/// Copies every skill `provider` offers into ThingMaker's imported skills, or
+/// brings those copies up to date, and returns the catalog that results.
+/// Listing a catalog never does this: the person asks for it.
+pub fn import_skills(home: &Path, config_dir: &Path, codex_home: &Path, root: Option<&Path>, provider: &str) -> Result<ResourceCatalog, DesktopError> {
+    build(home, config_dir, codex_home, root, Some(provider))
+}
+
+fn build(home: &Path, config_dir: &Path, codex_home: &Path, root: Option<&Path>, import: Option<&str>) -> Result<ResourceCatalog, DesktopError> {
     let mut entries = Vec::new();
     let mut settings = read(&config_dir.join("settings.json"))?;
     let mut project_dirs = Vec::new();
@@ -279,6 +402,8 @@ pub fn catalog_with_homes(home: &Path, config_dir: &Path, codex_home: &Path, roo
     add_external_skills(&mut entries, &home.join(".agents/skills"), "user", "agents-user", ".agents/skills");
     add_external_skills(&mut entries, &codex_home.join("skills"), "user", "codex-user", ".codex/skills");
     add_external_skills(&mut entries, &codex_home.join("skills/.system"), "user", "codex-system", ".codex/skills/.system");
+    add_external_skills(&mut entries, &home.join(".gemini/skills"), "user", "gemini-user", ".gemini/skills");
+    add_external_skills(&mut entries, &thingmaker_skills_root(home), "thingmaker", "thingmaker", "ThingMaker");
     add_mcps(&mut entries, &settings["mcpServers"], "user", "user", None, true, None);
     add_codex_mcps(&mut entries, &codex_home.join("config.toml"), "user", "codex-user")?;
     for directory in &project_dirs {
@@ -318,26 +443,16 @@ pub fn catalog_with_homes(home: &Path, config_dir: &Path, codex_home: &Path, roo
             let Some(path) = chosen.and_then(|install| install["installPath"].as_str()).map(PathBuf::from) else { continue };
             let manifest = read(&path.join(".claude-plugin/plugin.json"))?;
             let name = manifest["name"].as_str().unwrap_or_else(|| id.split('@').next().unwrap_or(id));
-            let group = format!("plugin:{id}");
             let enabled = enabled_plugins.get(id).copied().unwrap_or(false);
-            if path.join("SKILL.md").is_file() { add_skills(&mut entries, &path, &group, id, Some(name), enabled); }
-            add_skills(&mut entries, &path.join("skills"), &group, id, Some(name), enabled);
-            if let Some(paths) = manifest.get("skills") {
-                for custom in paths.as_array().cloned().unwrap_or_else(|| vec![paths.clone()]) {
-                    if let Some(custom) = custom.as_str() { add_skills(&mut entries, &path.join(custom), &group, id, Some(name), enabled); }
-                }
-            }
-            add_mcps(&mut entries, &read(&path.join(".mcp.json"))?, &group, id, Some(name), enabled, Some(&path));
-            if let Some(custom) = manifest.get("mcpServers") {
-                if custom.is_object() { add_mcps(&mut entries, custom, &group, id, Some(name), enabled, Some(&path)); }
-                else {
-                    for custom in custom.as_array().cloned().unwrap_or_else(|| vec![custom.clone()]) {
-                        if let Some(custom) = custom.as_str() { add_mcps(&mut entries, &read(&path.join(custom))?, &group, id, Some(name), enabled, Some(&path)); }
-                    }
-                }
-            }
+            add_plugin(&mut entries, &path, &manifest, id, &format!("plugin:{id}"), name, enabled)?;
         }
     }
+    plugins::add_synced_claude_plugins(&mut entries, &config_dir.join("plugins/synced"), &settings["oauthAccount"]);
+    plugins::add_codex_plugins(&mut entries, codex_home);
+    for entry in &mut entries { entry.provider = provider_of(&entry.source).map(str::to_string); }
+    let imports_root = imported::root(home);
+    if let Some(provider) = import { imported::sync(&imports_root, provider, &entries)?; }
+    let imports = imported::apply(&mut entries, &imports_root);
     // Later native definitions have precedence. A hidden duplicate cannot be
     // selected by origin when Claude itself resolves both by the same name.
     // The same manifest can explicitly list its default directories/files.
@@ -349,12 +464,23 @@ pub fn catalog_with_homes(home: &Path, config_dir: &Path, codex_home: &Path, roo
     for (index, entry) in entries.iter().enumerate() {
         if entry.available {
             let key = (entry.kind.clone(), entry.runtime_name.clone(), entry.source.starts_with(".codex/config"));
-            let user_skill_wins = entry.kind == "skill" && winners.get(&key).is_some_and(|previous: &usize| entries[*previous].group == "user");
-            if !user_skill_wins { winners.insert(key, index); }
+            let previous: Option<usize> = winners.get(&key).copied();
+            let user_skill_wins = entry.kind == "skill" && previous.is_some_and(|previous| entries[previous].group == "user");
+            // A plugin synced from claude.ai or installed in Codex is new to
+            // this list: a member that already selected a Claude plugin's
+            // server of the same name keeps the server it selected.
+            let yields = entry.yields && previous.is_some();
+            if !user_skill_wins && !yields { winners.insert(key, index); }
         }
     }
+    // ThingMaker's own skills are also installed where agents read them
+    // natively (`big-thing` in ~/.agents/skills). The native copy is marked,
+    // never turned off: a team saved with it keeps starting.
+    let own: BTreeMap<String, String> = entries.iter().filter(|entry| entry.kind == "skill" && entry.group == "thingmaker").map(|entry| (entry.skill_hash.clone(), entry.id.clone())).collect();
     for (index, entry) in entries.iter_mut().enumerate() {
-        if entry.kind == "skill" && !entry.bridge_skill && !entry.group.starts_with("plugin:") && skill_overrides.get(&entry.runtime_name).is_some_and(|mode| mode == "off" || mode == "user-invocable-only") {
+        if entry.kind == "skill" && entry.group != "thingmaker" { entry.duplicate_of = own.get(&entry.skill_hash).cloned(); }
+        if entry.kind == "skill" && !entry.group.starts_with("plugin:") && matches!(entry.source.as_str(), ".claude/skills" | "imported-skills/claude")
+            && skill_overrides.get(&entry.folder).is_some_and(|mode| mode == "off" || mode == "user-invocable-only") {
             entry.available = false;
             entry.problem = Some("Skill disabled for model invocation in Claude settings".into());
         } else if entry.kind == "mcp" && !entry.source.starts_with(".codex/config") && disabled_mcps.contains(&entry.runtime_name) {
@@ -365,26 +491,51 @@ pub fn catalog_with_homes(home: &Path, config_dir: &Path, codex_home: &Path, roo
             entry.problem = Some("Replaced by another definition of the same name".into());
         }
     }
-    entries.push(ResourceEntry {
-        id: BUILTIN_WEB.into(), name: "ThingMaker Web".into(), kind: "mcp".into(),
-        description: "Allow this agent to search and read the web using ThingMaker.".into(),
-        group: "builtin".into(), available: true, problem: None, source: "ThingMaker".into(),
-        target: None, mcp_dependencies: vec![], dependency_notes: vec![],
-        runtime_name: "thingmaker-web".into(), config: Value::Null, revision: "1".into(),
-        skill_path: None, bridge_skill: false,
-    });
+    if WEB_SUPPORTED {
+        entries.push(ResourceEntry {
+            id: BUILTIN_WEB.into(), name: "ThingMaker Web".into(), kind: "mcp".into(),
+            description: "Allow this agent to search and read the web using ThingMaker.".into(),
+            group: "builtin".into(), available: true, problem: None, source: "ThingMaker".into(),
+            target: None, mcp_dependencies: vec![], dependency_notes: vec![],
+            runtime_name: "thingmaker-web".into(), config: Value::Null, revision: "1".into(),
+            provider: Some("thingmaker".into()), ..Default::default()
+        });
+    }
     entries.sort_by(|a, b| a.id.cmp(&b.id));
     skill_dependencies::annotate(&mut entries);
-    Ok(ResourceCatalog { entries, notes: vec![
-        "Shared skills: .claude, .agents and .codex folders, plus installed Claude plugins. Legacy commands, enterprise/synced skills and cloud connectors are not listed. Skills may depend on tools or syntax specific to their original harness.".into(),
+    skill_links::annotate(&mut entries);
+    Ok(ResourceCatalog { entries, local_only: false, imports, imports_root, notes: vec![
+        "Shared skills: .claude, .agents, .codex and .gemini folders, ThingMaker's own skills, installed Claude plugins, plugins synced from claude.ai and enabled Codex plugins. Imported providers list their copies under ~/.thingmaker/imported-skills instead, as of their last import. Legacy commands, enterprise/synced skills and cloud connectors are not listed. Skills may depend on tools or syntax specific to their original harness.".into(),
         "Selection controls model-invoked skills and MCP servers. File access, slash commands, plugin hooks and managed policies are separate.".into(),
     ] })
 }
 
+/// Skills installed for ThingMaker itself, selectable by any agent.
+pub fn thingmaker_skills_root(home: &Path) -> PathBuf {
+    home.join(".thingmaker").join("skills")
+}
+
+/// Whose resource an origin is. `.agents/skills` is read natively by Codex.
+fn provider_of(source: &str) -> Option<&'static str> {
+    match source {
+        ".claude/skills" | ".claude" | "plugin" | ".claude/plugins/synced" => Some("claude"),
+        ".agents/skills" | ".codex/skills" | ".codex/skills/.system" | ".codex/config.toml" | ".codex/plugins" => Some("codex"),
+        ".gemini/skills" => Some("gemini"),
+        "ThingMaker" => Some("thingmaker"),
+        _ => None,
+    }
+}
+
 pub const BUILTIN_WEB: &str = "mcp:builtin:thingmaker-web";
+/// The Local images connection (`images_mcp`), offered once image generation is set up.
+pub const BUILTIN_IMAGES: &str = "mcp:builtin:local-images";
+/// The systems whose installer carries the web runtime (its own Node.js and Chromium).
+pub const WEB_SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 
 pub struct ResolvedResources {
     pub builtin_web: bool,
+    /// Whether the Local images connection is selected and can run.
+    pub builtin_images: bool,
     pub skills: Vec<String>,
     pub mcps: BTreeMap<String, Value>,
     pub revision: String,
@@ -392,6 +543,7 @@ pub struct ResolvedResources {
 }
 
 pub struct SelectedSkill {
+    staged_revision: Option<blake3::Hash>,
     pub path: PathBuf,
     pub runtime_name: String,
     pub bridge: bool,
@@ -430,6 +582,12 @@ pub fn apply_to_launch(mut resources: ResolvedResources, launch: &mut crate::age
                 return Err(DesktopError::io("The skill directory contains the local session folder"));
             }
             copy_skill_files(source, &directory).map_err(|e| DesktopError::io(format!("Cannot stage {}: {e}", skill.name)))?;
+            if let Some(expected) = skill.staged_revision {
+                let staged = skill_directory_hash(&directory).map_err(|e| DesktopError::io(e.to_string()))?;
+                if staged != expected {
+                    return Err(DesktopError::conflict(format!("{} changed while its files were being staged. Retry the launch.", skill.name)));
+                }
+            }
             skill.path = directory.join("SKILL.md").canonicalize().map_err(|e| DesktopError::io(e.to_string()))?;
             let manifest = plugin.join(".claude-plugin");
             std::fs::create_dir(&manifest).and_then(|_| std::fs::write(manifest.join("plugin.json"), json!({"name":plugin_name,"version":"1.0.0"}).to_string())).map_err(|e| DesktopError::io(e.to_string()))?;
@@ -473,6 +631,38 @@ pub fn apply_to_launch(mut resources: ResolvedResources, launch: &mut crate::age
     }
 }
 
+/// Hash the exact tree a local worker receives. Sorting and framing the entries
+/// makes the digest independent of filesystem enumeration order.
+fn skill_directory_hash(directory: &Path) -> std::io::Result<blake3::Hash> {
+    let mut entries = std::fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    let mut tree = blake3::Hasher::new();
+    for entry in entries {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        tree.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
+        let kind = entry.file_type()?;
+        let digest = if kind.is_dir() {
+            tree.update(b"d");
+            skill_directory_hash(&entry.path())?
+        } else if kind.is_file() {
+            tree.update(b"f");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tree.update(&entry.metadata()?.permissions().mode().to_le_bytes());
+            }
+            let mut contents = blake3::Hasher::new();
+            contents.update_reader(std::fs::File::open(entry.path())?)?;
+            contents.finalize()
+        } else {
+            return Err(std::io::Error::other(format!("unsupported linked or special file: {}", entry.path().display())));
+        };
+        tree.update(digest.as_bytes());
+    }
+    Ok(tree.finalize())
+}
+
 fn copy_skill_files(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(destination)?;
     for entry in std::fs::read_dir(source)? {
@@ -498,9 +688,19 @@ pub struct PreparedClaudeSkills {
 fn add_external_skills(out: &mut Vec<ResourceEntry>, directory: &Path, group: &str, prefix: &str, source: &str) {
     let start = out.len();
     add_skills(out, directory, group, prefix, None, true);
-    for entry in &mut out[start..] {
+    bridge_skills(&mut out[start..], source);
+}
+
+/// Skills Claude Code does not load natively are linked into ephemeral
+/// single-skill plugins at launch (see `prepare_claude_skills`); Codex reads
+/// them by path either way.
+fn bridge_skills(entries: &mut [ResourceEntry], source: &str) {
+    for entry in entries.iter_mut().filter(|entry| entry.kind == "skill") {
+        let folder = if entry.folder.is_empty() { entry.runtime_name.clone() } else { entry.folder.clone() };
+        // A plugin skill may name itself `plugin:skill`; its bridge supplies the prefix.
         let original = entry.skill_path.as_ref().and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| super::skills::parse_frontmatter(&text).name).unwrap_or_else(|| entry.runtime_name.clone());
+            .and_then(|text| super::skills::parse_frontmatter(&text).name)
+            .map(|name| name.rsplit(':').next().unwrap_or_default().to_string()).filter(|name| !name.is_empty()).unwrap_or(folder);
         let plugin = format!("tm-{}", &content_hash(entry.id.as_bytes())[..16]);
         entry.runtime_name = format!("{plugin}:{original}");
         entry.name = original;
@@ -546,30 +746,50 @@ pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environ
     let mut revisions = BTreeMap::new();
     let mut skill_sources = Vec::new();
     let mut selected_paths = std::collections::BTreeSet::new();
-    for entry in catalog.entries.iter().filter(|entry| entry.kind == "skill" && selection.skills.contains(&entry.id)) {
+    // Only the picked skills are saved; the ones they refer to come along
+    // when the selection asks, and need their connections like any other.
+    let skill_ids = expand_skills(catalog, selection);
+    for entry in catalog.entries.iter().filter(|entry| entry.kind == "skill" && skill_ids.contains(&entry.id)) {
         for dependency in entry.mcp_dependencies.iter().filter(|dependency| dependency.required) {
             if !dependency.mcp_ids.iter().any(|id| selection.mcps.contains(id)) {
                 return Err(DesktopError::not_ready(format!("Skill {} requires MCP {}. Enable a matching connection in this member's selector.", entry.name, dependency.name)));
             }
         }
     }
-    for (kind, ids) in [("skill", &selection.skills), ("mcp", &selection.mcps)] {
+    for (kind, ids) in [("skill", &skill_ids), ("mcp", &selection.mcps)] {
         for id in ids {
+            if !WEB_SUPPORTED && kind == "mcp" && id == BUILTIN_WEB { continue; }
+            // Local images comes and goes with the models on this computer: a
+            // member that selected it still starts, without it, when there are none.
+            if kind == "mcp" && id == BUILTIN_IMAGES && !catalog.entries.iter().any(|entry| entry.id == *id && entry.available) { continue; }
             let entry = catalog.entries.iter().find(|entry| entry.id == *id && entry.kind == kind && entry.available)
                 .ok_or_else(|| DesktopError::not_ready(format!("Selected resource {id} is missing or disabled. Edit this member's selection.")))?;
-            revisions.insert(id, &entry.revision);
+            revisions.insert(id, entry.revision.clone());
+            // The same skill twice, once as ThingMaker's own: load ThingMaker's.
+            if kind == "skill" && entry.duplicate_of.as_ref().is_some_and(|own| skill_ids.contains(own)) { continue }
             if kind == "skill" {
                 let path = entry.skill_path.as_ref().and_then(|path| path.canonicalize().ok()).ok_or_else(|| DesktopError::not_ready("Selected skill file is no longer available"))?;
                 // A symlinked installation can expose the same physical skill
                 // through several origins; load it once, preferring the first selection.
                 if selected_paths.insert(path.clone()) {
+                    // From here on this copy may be read by a session.
+                    if entry.source.starts_with("imported-skills/") { imported::hold(&catalog.imports_root); }
                     skills.push(entry.runtime_name.clone());
-                    skill_sources.push(SelectedSkill { path, runtime_name: entry.runtime_name.clone(), bridge: entry.bridge_skill, name: entry.name.clone(), description: entry.description.clone() });
+                    let staged_revision = if catalog.local_only {
+                        let source = path.parent().ok_or_else(|| DesktopError::io("Missing skill directory"))?;
+                        let hash = skill_directory_hash(source).map_err(|e| DesktopError::io(format!("Cannot read {}: {e}", entry.name)))?;
+                        revisions.insert(id, format!("{}:{hash}", entry.revision));
+                        Some(hash)
+                    } else { None };
+                    skill_sources.push(SelectedSkill { staged_revision, path, runtime_name: entry.runtime_name.clone(), bridge: entry.bridge_skill, name: entry.name.clone(), description: entry.description.clone() });
                 }
             }
-            else if entry.id != BUILTIN_WEB {
+            else if entry.id != BUILTIN_WEB && entry.id != BUILTIN_IMAGES {
                 let mut config = entry.config.clone();
                 expand_environment(&mut config, environment)?;
+                if catalog.local_only && !local_endpoint(&config) {
+                    return Err(DesktopError::not_ready("Local agents can only reach MCP servers on this computer"));
+                }
                 if mcps.insert(entry.runtime_name.clone(), config).is_some() {
                     return Err(DesktopError::conflict("Two selected MCP definitions use the same server name. Select one origin for that server."));
                 }
@@ -579,11 +799,15 @@ pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environ
     skills.sort();
     skills.dedup();
     let revision = content_hash(serde_json::to_vec(&json!([revisions, mcps])).unwrap_or_default().as_slice());
-    let builtin_web = selection.mcps.iter().any(|id| id == BUILTIN_WEB);
+    let builtin_web = WEB_SUPPORTED && selection.mcps.iter().any(|id| id == BUILTIN_WEB);
     if builtin_web && mcps.contains_key("thingmaker-web") {
         return Err(DesktopError::conflict("Choose one definition for thingmaker-web"));
     }
-    Ok(ResolvedResources { builtin_web, skills, mcps, revision, skill_sources })
+    let builtin_images = selection.mcps.iter().any(|id| id == BUILTIN_IMAGES) && catalog.entries.iter().any(|entry| entry.id == BUILTIN_IMAGES && entry.available);
+    if builtin_images && mcps.contains_key(crate::agents::local::images_mcp::SERVER_NAME) {
+        return Err(DesktopError::conflict("Choose one definition for local-images"));
+    }
+    Ok(ResolvedResources { builtin_web, builtin_images, skills, mcps, revision, skill_sources })
 }
 
 fn expand_environment(value: &mut Value, env: &HashMap<String, String>) -> Result<(), DesktopError> {
@@ -612,9 +836,9 @@ fn expand_environment(value: &mut Value, env: &HashMap<String, String>) -> Resul
 
 /// Fail closed on older installations: this pilot was verified with these
 /// adapter/SDK versions, rather than assuming unknown versions honor options.
-pub fn check_harness(adapter_script: &Path, local: bool) -> Result<(), DesktopError> {
+pub fn check_harness(adapter_script: &Path) -> Result<(), DesktopError> {
     let package = adapter_script.parent().and_then(Path::parent).ok_or_else(|| DesktopError::not_ready("Cannot locate Claude ACP package"))?;
-    let (adapter, sdk) = if local { ((0, 85, 1), (0, 3, 286)) } else { ((0, 106, 0), (0, 3, 322)) };
+    let (adapter, sdk) = ((0, 106, 0), (0, 3, 322));
     for (file, minimum) in [(package.join("package.json"), adapter), (package.join("node_modules/@anthropic-ai/claude-agent-sdk/package.json"), sdk)] {
         let value = read(&file)?;
         let version = value["version"].as_str().unwrap_or("");
@@ -663,6 +887,29 @@ mod tests {
     }
 
     #[test]
+    fn local_images_is_offered_once_set_up_and_never_keeps_a_member_from_starting() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join(".claude");
+        let selected = ResourceSelection { skills: vec![], mcps: vec![BUILTIN_IMAGES.into()], ..Default::default() };
+        let not_ready = catalog(temp.path(), &config, None).unwrap().with_local_images(Err("Set up Local Image Generation in Providers first.".into()));
+        assert!(!resolve(&not_ready, &selected, &HashMap::new()).unwrap().builtin_images, "selected but not set up: the member starts without it");
+        if crate::agents::local::images::unsupported_reason().is_some() {
+            assert!(not_ready.entries.iter().all(|entry| entry.id != BUILTIN_IMAGES), "not offered where pictures cannot be made");
+            return;
+        }
+        let entry = not_ready.entries.iter().find(|entry| entry.id == BUILTIN_IMAGES).unwrap();
+        assert!(!entry.available && entry.problem.as_deref() == Some("Set up Local Image Generation in Providers first."));
+        assert_eq!((entry.name.as_str(), entry.group.as_str(), entry.kind.as_str()), ("Local images", "builtin", "mcp"));
+        let ready = catalog(temp.path(), &config, None).unwrap().with_local_images(Ok(())).with_local_images(Ok(()));
+        assert_eq!(ready.entries.iter().filter(|entry| entry.id == BUILTIN_IMAGES).count(), 1);
+        let resolved = resolve(&ready, &selected, &HashMap::new()).unwrap();
+        assert!(resolved.builtin_images && resolved.mcps.is_empty(), "started by the host, like ThingMaker Web");
+        assert!(!resolve(&ready, &ResourceSelection::default(), &HashMap::new()).unwrap().builtin_images, "a custom selection without it leaves it out");
+        let local = ready.local_only();
+        assert!(local.entries.iter().find(|entry| entry.id == BUILTIN_IMAGES).unwrap().available, "it runs on this computer, so local agents may select it");
+    }
+
+    #[test]
     fn explicit_empty_missing_and_environment_resolution_never_widen_selection() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join(".claude");
@@ -670,16 +917,17 @@ mod tests {
         let found = catalog(temp.path(), &config, None).unwrap();
         let empty = resolve(&found, &ResourceSelection::default(), &HashMap::new()).unwrap();
         assert!(empty.skills.is_empty() && empty.mcps.is_empty());
-        let selected = ResourceSelection { skills: vec![], mcps: vec!["mcp:user:files".into()] };
+        let selected = ResourceSelection { skills: vec![], mcps: vec!["mcp:user:files".into()], ..Default::default() };
         assert!(resolve(&found, &selected, &HashMap::new()).is_err());
         let resolved = resolve(&found, &selected, &HashMap::from([("TOKEN".into(), "credential".into())])).unwrap();
         assert_eq!(resolved.mcps["files"]["env"]["TOKEN"], "credential");
         let changed = resolve(&found, &selected, &HashMap::from([("TOKEN".into(), "rotated".into())])).unwrap();
         assert_ne!(resolved.revision, changed.revision);
-        let missing = ResourceSelection { skills: vec!["skill:project:missing".into()], mcps: vec![] };
+        let missing = ResourceSelection { skills: vec!["skill:project:missing".into()], mcps: vec![], ..Default::default() };
         assert!(resolve(&found, &missing, &HashMap::new()).is_err());
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_web_scout_skill_offers_the_builtin_connection_but_only_selecting_it_enables_web() {
         let home = tempfile::tempdir().unwrap();
@@ -688,7 +936,7 @@ mod tests {
         let found = catalog(home.path(), &claude, None).unwrap().local_only();
         let skill = found.entries.iter().find(|e| e.id == "skill:user:web-scout").unwrap();
         assert!(skill.mcp_dependencies.iter().any(|dep| dep.mcp_ids.iter().any(|id| id == BUILTIN_WEB)));
-        let mut chosen = ResourceSelection { skills: vec![skill.id.clone()], mcps: vec![] };
+        let mut chosen = ResourceSelection { skills: vec![skill.id.clone()], mcps: vec![], ..Default::default() };
         let without = resolve(&found, &chosen, &HashMap::new()).unwrap();
         assert!(!without.builtin_web);
         chosen.mcps.push(BUILTIN_WEB.into());
@@ -712,7 +960,7 @@ mod tests {
         write(&config.join("settings.json"), r#"{"enabledPlugins":{"art@market":true}}"#);
         write(&config.join("plugins/installed_plugins.json"), &json!({"version":2,"plugins":{"art@market":[{"scope":"user","installPath":plugin}]}}).to_string());
         let found = catalog(temp.path(), &config, Some(&root)).unwrap();
-        let selected = ResourceSelection { skills: vec![], mcps: vec!["mcp:local:same".into(), "mcp:art@market:paint".into()] };
+        let selected = ResourceSelection { skills: vec![], mcps: vec!["mcp:local:same".into(), "mcp:art@market:paint".into()], ..Default::default() };
         let resolved = resolve(&found, &selected, &HashMap::new()).unwrap();
         assert_eq!(resolved.mcps["same"]["command"], "local");
         assert_eq!(Path::new(resolved.mcps["plugin:art:paint"]["args"][0].as_str().unwrap()), plugin.join("server.js"));
@@ -729,7 +977,7 @@ mod tests {
         write(&home.join(".claude.json"), r#"{"mcpServers":{"remote":{"type":"http","url":"https://example.test"},"loopback":{"type":"http","url":"http://localhost:8800"}}}"#);
         let found = catalog(home, &home.join(".claude"), None).unwrap().local_only();
         assert!(!found.entries.iter().find(|entry| entry.id == "mcp:user:remote").unwrap().available);
-        let selection = ResourceSelection { skills: vec!["skill:user:probe".into()], mcps: vec!["mcp:user:loopback".into()] };
+        let selection = ResourceSelection { skills: vec!["skill:user:probe".into()], mcps: vec!["mcp:user:loopback".into()], ..Default::default() };
         let mut claude = ClaudeLaunchOptions::new(home, "node", vec![]);
         claude.local = Some(LocalTarget { kind: LocalKind::Agent, model: "m".into(), served: "m".into(), window: 16384, home: home.into() });
         let mut codex = CodexLaunchOptions::new(home, "codex");
@@ -748,13 +996,56 @@ mod tests {
     }
 
     #[test]
+    fn local_worker_revision_tracks_auxiliary_skill_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let directory = home.join(".claude/skills/helper");
+        write(&directory.join("SKILL.md"), "# Helper");
+        let found = catalog(home, &home.join(".claude"), None).unwrap().local_only();
+        let selection = ResourceSelection { skills: vec!["skill:user:helper".into()], mcps: vec![], ..Default::default() };
+        let snapshot = || resolve(&found, &selection, &HashMap::new()).unwrap();
+        let original = snapshot().revision;
+        let script = directory.join("scripts/helper.py");
+        write(&script, "first");
+        let first = snapshot();
+        assert_ne!(original, first.revision);
+        write(&script, "other");
+        let changed = snapshot().revision;
+        assert_ne!(first.revision, changed);
+        let mut options = crate::agents::codex::CodexLaunchOptions::new(home, "codex");
+        options.local = true;
+        options.codex_home = Some(home.join("codex"));
+        assert!(apply_to_launch(first, &mut crate::agents::AgentLaunch::Codex(options)).is_err());
+        std::fs::rename(&script, directory.join("scripts/tool.py")).unwrap();
+        assert_ne!(changed, snapshot().revision);
+        std::fs::remove_dir_all(directory.join("scripts")).unwrap();
+        assert_eq!(original, snapshot().revision);
+    }
+
+    #[test]
+    fn local_endpoints_fail_closed_before_and_after_expansion() {
+        let temp = tempfile::tempdir().unwrap();
+        write(&temp.path().join(".claude.json"), r#"{"mcpServers":{"var":{"type":"http","url":"${MCP_URL}"},"bad":{"type":"http","url":"invalid"},"loop":{"type":"http","url":"http://localhost/${PATH}"}}}"#);
+        let mut catalog = catalog(temp.path(), &temp.path().join(".claude"), None).unwrap().local_only();
+        for name in ["var","bad"] {
+            assert!(!catalog.entries.iter().find(|e| e.id == format!("mcp:user:{name}")).unwrap().available);
+        }
+        // Resolution validates the final definition independently of the catalog preview.
+        let entry = catalog.entries.iter_mut().find(|e| e.id == "mcp:user:loop").unwrap();
+        entry.config["url"] = json!("${MCP_URL}");
+        let selection = ResourceSelection { skills: vec![], mcps: vec![entry.id.clone()], ..Default::default() };
+        let vars = HashMap::from([("MCP_URL".into(), "https://example.com".into())]);
+        assert!(resolve(&catalog, &selection, &vars).is_err());
+    }
+
+    #[test]
     fn missing_or_old_harness_is_rejected_before_launch() {
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("dist/index.js");
-        assert!(check_harness(&script, false).is_err());
+        assert!(check_harness(&script).is_err());
         write(&temp.path().join("package.json"), r#"{"version":"0.106.0"}"#);
         write(&temp.path().join("node_modules/@anthropic-ai/claude-agent-sdk/package.json"), r#"{"version":"0.3.322"}"#);
-        assert!(check_harness(&script, false).is_ok());
+        assert!(check_harness(&script).is_ok());
     }
 
     #[test]
@@ -782,7 +1073,7 @@ mod tests {
         for id in ["skill:agents-user:art", "skill:codex-user:art", "skill:agents-project:art", "skill:codex-project:art", "skill:codex-system:art"] {
             assert!(found.entries.iter().any(|entry| entry.id == id && entry.available));
         }
-        let chosen = ResourceSelection { skills: vec!["skill:agents-user:art".into(), "skill:codex-project:art".into()], mcps: vec![] };
+        let chosen = ResourceSelection { skills: vec!["skill:agents-user:art".into(), "skill:codex-project:art".into()], mcps: vec![], ..Default::default() };
         let resolved = resolve(&found, &chosen, &HashMap::new()).unwrap();
         assert_ne!(resolved.skills[0], resolved.skills[1], "same-named skills get separate bridge namespaces");
         let prepared = prepare_claude_skills(&resolved).unwrap().unwrap();
@@ -804,10 +1095,10 @@ mod tests {
         let found = catalog(temp.path(), &temp.path().join(".claude"), None).unwrap();
         assert!(found.entries.iter().filter(|entry| entry.kind == "mcp").all(|entry| entry.available));
         let environment = HashMap::from([("PAINT_TOKEN".into(), "not-for-renderer".into())]);
-        let resolved = resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:codex-user:paint".into()] }, &environment).unwrap();
+        let resolved = resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:codex-user:paint".into()], ..Default::default() }, &environment).unwrap();
         assert_eq!(resolved.mcps["paint"]["headers"]["Authorization"], "Bearer not-for-renderer");
         assert!(!serde_json::to_string(&found).unwrap().contains("not-for-renderer"));
-        assert!(resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:user:paint".into(), "mcp:codex-user:paint".into()] }, &environment).is_err());
+        assert!(resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:user:paint".into(), "mcp:codex-user:paint".into()], ..Default::default() }, &environment).is_err());
     }
 
     #[test]
@@ -822,7 +1113,7 @@ mod tests {
         let found = catalog(&home, &home.join(".claude"), Some(&root)).unwrap();
         assert!(found.entries.iter().find(|entry| entry.id == "mcp:codex-user:paint").unwrap().available, "the user's own server keeps its place");
         assert!(found.entries.iter().all(|entry| !entry.id.contains("project-parent")), "no folder above a non-repository workspace is a project folder");
-        let resolved = resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:codex-user:paint".into()] }, &HashMap::new()).unwrap();
+        let resolved = resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:codex-user:paint".into()], ..Default::default() }, &HashMap::new()).unwrap();
         assert_eq!(resolved.mcps["paint"]["command"], "paint");
         // Nor is $HOME itself, when it is the workspace.
         write(&home.join(".codex/skills/art/SKILL.md"), "---\nname: art\ndescription: Draw\n---\n");
@@ -862,7 +1153,7 @@ mod tests {
         assert_eq!(entry("mcp:project:local").target.as_deref(), Some("mcp.example.test"));
         let public = serde_json::to_string(&found).unwrap();
         assert!(!public.contains("secret"), "{public}");
-        assert!(resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:project:committed".into()] }, &HashMap::new()).is_err());
+        assert!(resolve(&found, &ResourceSelection { skills: vec![], mcps: vec!["mcp:project:committed".into()], ..Default::default() }, &HashMap::new()).is_err());
         write(&config.join("settings.json"), r#"{"enableAllProjectMcpServers":true}"#);
         let all = catalog(&home, &config, Some(&root)).unwrap();
         assert!(all.entries.iter().find(|entry| entry.id == "mcp:project:committed").unwrap().available);

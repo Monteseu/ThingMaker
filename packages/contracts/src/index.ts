@@ -171,10 +171,10 @@ export const PROVIDER_LABELS: Record<Provider, string> = { claude: "Claude Code"
 export const PROVIDER_SHORT: Record<Provider, string> = { claude: "CC", codex: "CX", gemini: "GM", local: "LM" };
 /**
  * Providers that can lead a team. An orchestrator has to take the session's
- * own `team` MCP server; Antigravity's `agy` only reads MCP servers from its
- * global configuration, so Gemini is a worker or a plain session.
+ * own `team` MCP server. Gemini team sessions use native `agy acp` to receive
+ * session-local servers without changing the user's shared configuration.
  */
-export const ORCHESTRATOR_PROVIDERS: readonly Provider[] = ["claude", "codex", "local"] as const;
+export const ORCHESTRATOR_PROVIDERS: readonly Provider[] = ["claude", "codex", "gemini", "local"] as const;
 
 /**
  * Local Models: models in Ollama on this computer, free and private. A model
@@ -183,15 +183,16 @@ export const ORCHESTRATOR_PROVIDERS: readonly Provider[] = ["claude", "codex", "
  * reaches only this computer. A bare name is a chat.
  */
 /**
- * One of a provider's accounts (Claude Code, Codex). The default is the
+ * One of a provider's accounts (Claude Code, Codex, Gemini). The default is the
  * person's own folder; an added one has a folder of its own that shares
  * everything but the sign-in. The active one is used by new sessions.
  */
-export type AccountView = { id: string; provider: Provider; label: string; isDefault: boolean; active: boolean; auth?: ProviderAuthStatus };
-export const ACCOUNT_PROVIDERS: readonly Provider[] = ["claude", "codex"] as const;
+export type AccountView = { id: string; provider: Provider; label: string; isDefault: boolean; active: boolean; conflicts?: string[]; auth?: ProviderAuthStatus };
+export const ACCOUNT_PROVIDERS: readonly Provider[] = ["claude", "codex", "gemini"] as const;
 
 export type LocalAccess = "sandbox" | "user";
-export type LocalKind = "chat" | "agent";
+/** `image` is a local image model (`@image/<id>`): it makes pictures, it does not talk or use tools. */
+export type LocalKind = "chat" | "agent" | "image";
 
 /**
  * Older generations kept out of the pickers: Anthropic's 4.x models (from
@@ -208,6 +209,7 @@ export function isRetiredModel(provider: Provider, model: { id: string; name: st
 }
 export function parseLocalModel(id: string | undefined): { kind: LocalKind; name: string } {
   if (!id) return { kind: "chat", name: "" };
+  if (id.startsWith("@image/")) return { kind: "image", name: id.slice("@image/".length) };
   if (id.startsWith("@agent/@opencode/")) return { kind: "agent", name: id.slice("@agent/@opencode/".length) };
   if (id.startsWith("@agent/@codex/")) return { kind: "agent", name: id.slice("@agent/@codex/".length) };
   if (id.startsWith("@agent/")) return { kind: "agent", name: id.slice("@agent/".length) };
@@ -264,6 +266,125 @@ export type LocalPullEvent =
   | { kind: "done" }
   | { kind: "cancelled" }
   | { kind: "failed"; message: string };
+
+/**
+ * Local Image Generation: image models that run on this computer through
+ * MFLUX (Macs with Apple silicon). Apart from Ollama: neither needs the
+ * other. A session or helper on one has the model id `@image/<id>`; each
+ * prompt is one picture to make, saved in the workspace.
+ */
+export const LOCAL_IMAGE_PREFIX = "@image/";
+/**
+ * The built-in Local images connection in Skills and connections: a
+ * `generate_image` tool on the local image models. Every Claude Code and
+ * Codex session that inherits its setup has it once image generation is set
+ * up; a custom selection has it when ticked.
+ */
+export const LOCAL_IMAGES_CONNECTION = "mcp:builtin:local-images";
+export function isLocalImageModel(id: string | undefined | null): boolean {
+  return !!id && id.startsWith(LOCAL_IMAGE_PREFIX);
+}
+/** One model of the built-in list (never fetched), with its state on this computer. */
+export type LocalImageModel = {
+  /** `flux2-klein-4b`; the model id is `@image/flux2-klein-4b`. */
+  id: string;
+  /** "FLUX.2 [klein] 4B". */
+  name: string;
+  /** What it is good at, one line. */
+  purpose: string;
+  /** Download size. */
+  sizeBytes: number;
+  /** "Apache 2.0", "FLUX Non-Commercial". */
+  license: string;
+  /** Whether its license allows commercial use of the pictures. */
+  commercial: boolean;
+  /** Whether it can start from reference images (edits). */
+  references: boolean;
+  /** Whether it fits this computer's memory; absent when memory is unknown. */
+  fit?: LocalFit | null;
+  installed: boolean;
+  /** Bytes already on disk from an unfinished download. */
+  partialBytes: number;
+  /** Whether a download of it is running now. */
+  downloading: boolean;
+};
+export type LocalImagesStatus = {
+  /** Whether this computer can run image models at all (macOS on Apple silicon). */
+  supported: boolean;
+  /** Why not, when unsupported. */
+  problem?: string;
+  /** The image engine (MFLUX in its own Python environment, kept in ThingMaker's data folder). */
+  engine: {
+    installed: boolean;
+    /** MFLUX's version, when installed. */
+    version?: string;
+    /** Whether an engine install is running now. */
+    installing: boolean;
+  };
+  models: LocalImageModel[];
+  memoryBytes?: number;
+  /** Free space where the models are kept. */
+  freeBytes?: number;
+  /** Where pictures are saved, relative to the session's workspace. */
+  outputDir: string;
+};
+export type LocalImagesInstallEvent =
+  | { kind: "step"; step: "uv" | "python" | "engine" | "check"; message: string }
+  | { kind: "log"; line: string }
+  | { kind: "done"; version: string }
+  | { kind: "cancelled" }
+  | { kind: "failed"; message: string };
+export type LocalImagesPullEvent =
+  | { kind: "progress"; completed: number; total: number }
+  | { kind: "done" }
+  | { kind: "cancelled" }
+  | { kind: "failed"; message: string };
+/**
+ * How far a picture has come: waiting for the computer, loading the model,
+ * drawing (the model's steps, with its estimate of the time left), saving,
+ * then done or failed. An image session's tool call carries it in `_meta`
+ * under {@link LOCAL_IMAGE_PROGRESS_META}, with the model and size; the
+ * Providers card's test picture streams it.
+ */
+export type LocalImageStage = "waiting" | "loading" | "drawing" | "saving" | "done" | "failed";
+export type LocalImageProgress = {
+  stage: LocalImageStage;
+  /** From 1. */
+  picture: number;
+  pictures: number;
+  step: number;
+  /** 0 until the model says how many steps it takes. */
+  steps: number;
+  secondsLeft?: number | null;
+  /** Since the request started. */
+  seconds: number;
+  model?: string;
+  width?: number;
+  height?: number;
+  /** Once done: each picture's seed, to make it again. */
+  seeds?: number[];
+};
+export const LOCAL_IMAGE_PROGRESS_META = "thingmaker/imageProgress";
+/** The share done, 0 to 1, across the pictures; null while it cannot be measured (waiting, loading the first model). Mirrors the supervisor's `Progress::fraction`. */
+export function imageProgressFraction(progress: LocalImageProgress): number | null {
+  const before = Math.max(0, progress.picture - 1);
+  const pictures = Math.max(1, progress.pictures);
+  switch (progress.stage) {
+    case "waiting":
+    case "failed":
+      return null;
+    case "loading":
+      return progress.picture <= 1 ? null : before / pictures;
+    case "drawing":
+      return progress.steps > 0 ? (before + progress.step / progress.steps) / pictures : before / pictures;
+    case "saving":
+      return (before + 1) / pictures;
+    case "done":
+      return 1;
+  }
+}
+/** A test picture made from the Providers card, kept in ThingMaker's data folder (absolute path). */
+export type LocalImagesTry = { path: string; seconds: number; width: number; height: number; seed: number };
 
 export type QuotaStatus = "allowed" | "warning" | "rejected";
 /** One usage window, as the provider names it (`five_hour`, `seven_day_opus`, `primary`, …). */
@@ -349,9 +470,19 @@ export type EventEnvelope = {
 
 export type Snapshot = {
   localAccess?: LocalAccess;
+  webAvailable?: boolean;
   handle: SessionHandle;
   /** The provider this attachment runs on, and so which account it spends. */
   provider: Provider;
+  /** Account fixed when this attachment opened; independent of the global picker. */
+  accountId?: string | null;
+  /**
+   * Whether this attachment has the tools to lead a team. One without them
+   * (a Gemini session opened without a team, a local chat) cannot be given a
+   * team while it runs, and cannot read a continuity archive. Absent on an
+   * older host: assume it has.
+   */
+  leadsTeam?: boolean;
   historyStart: DecimalId;
   historyDropped: number;
   /** The agent's own id for the session, once `session/new` has answered. */
@@ -419,9 +550,9 @@ export function asConfigOptions(value: unknown): SessionConfigOption[] {
   return out;
 }
 
-/** Whether a config option is the reasoning effort, by either dialect's id. */
+/** Whether a config option is the reasoning effort, by the provider's advertised id. */
 export function isEffortOption(configId: string): boolean {
-  return configId === "effort" || configId === "reasoning_effort";
+  return configId === "effort" || configId === "reasoning_effort" || configId === "thought_level";
 }
 
 export type SubmissionOutcome =
@@ -459,6 +590,11 @@ export type EnqueueOutcome = { outcome: "queued"; position: number } | { outcome
 // ---------------------------------------------------------------------------
 
 export type TrustState = "untrusted" | "inspect_only" | "trusted_local";
+
+/** A conversation that belongs to no project: a workspace in an empty
+ *  folder ThingMaker made for it. A temporary one is deleted when ThingMaker
+ *  quits; `deleting` marks one left by the last run, waiting to go. */
+export type QuickChat = { workspaceId: string; temporary: boolean; createdAt: number; temporarySince?: number; deleting?: boolean };
 
 export type WorkspaceRecord = {
   id: string;
@@ -541,24 +677,63 @@ export type WorkerSlot = {
   prompt?: string;
   /** Absent inherits; present with empty arrays enables no optional resources. */
   resources?: MemberResourceSelection;
+  /** Skills and MCP servers, by name, that a team installed from a catalog
+   *  asked for and this computer did not have. Each joins `resources` once
+   *  one of that name appears. Kept by the interface; the host ignores it. */
+  wanted?: WantedResources;
 };
 
-export type MemberResourceSelection = { skills: string[]; mcps: string[] };
+/** Resources named by a catalog team, missing when it was installed. */
+export type WantedResources = { skills: string[]; mcps: string[] };
+
+/** `skills` and `mcps` are what the person ticked. `referencedSkills` also
+ *  loads the skills those refer to (a catalog entry's `skillDependencies`,
+ *  followed through), except the `excludedSkills` the person took out again.
+ *  Both are left out when unused, so a selection saved before they existed is
+ *  stored, compared and launched exactly as it was. */
+export type MemberResourceSelection = { skills: string[]; mcps: string[]; referencedSkills?: boolean; excludedSkills?: string[] };
 export type MemberMcpDependency = { name: string; evidence: "declared" | "reference"; required: boolean; mcpIds: string[] };
-export type MemberResourceEntry = { id: string; kind: "skill" | "mcp"; name: string; description: string; group: string; source?: string; target?: string; available: boolean; problem: string | null; mcpDependencies?: MemberMcpDependency[]; dependencyNotes?: string[] };
-export type MemberResourceCatalog = { entries: MemberResourceEntry[]; notes: string[]; problem: string | null };
+/** A provider whose skills can be copied into `~/.thingmaker/imported-skills/<provider>`. */
+export type ImportedSkillsProvider = "claude" | "codex" | "gemini";
+/** One provider's import. Once `imported`, the catalog lists the copies in
+ *  place of the provider's own skills, as the last import left them: `outdated`
+ *  of them have a source that changed since. Only `importedSkillsSetup` copies;
+ *  listing the catalog never does. `syncedAt` is unix ms. */
+export type ImportedSkillsStatus = { provider: ImportedSkillsProvider; imported: boolean; skills: number; outdated: number; syncedAt: number | null; problem: string | null };
+/** `skillDependencies` holds the ids of the skills this one refers to (direct
+ *  only). `provider` is whose skill or server it is. `duplicateOf` is the
+ *  ThingMaker skill this one is a word-for-word copy of; both stay selectable. */
+export type MemberResourceEntry = { id: string; kind: "skill" | "mcp"; name: string; description: string; group: string; source?: string; target?: string; available: boolean; problem: string | null; mcpDependencies?: MemberMcpDependency[]; dependencyNotes?: string[]; skillDependencies?: string[]; provider?: ImportedSkillsProvider | "thingmaker" | null; duplicateOf?: string };
+export type MemberResourceCatalog = { entries: MemberResourceEntry[]; notes: string[]; problem: string | null; imports?: ImportedSkillsStatus[] };
+
+/**
+ * Who on a team may message the others directly: nobody, its members on
+ * cloud providers, or everyone. A local model runs sandboxed and offline, and
+ * a message to a cloud member is a way out of that, so it is left out unless
+ * the team says `all`.
+ */
+export type AgentChat = "off" | "cloud" | "all";
+export const DEFAULT_AGENT_CHAT: AgentChat = "cloud";
 
 /** The team behind one orchestrator session. */
 export type Combo = {
   workers: WorkerSlot[];
   /** Whether the orchestrator may also start its own provider's subagents. Read at session start. */
   nativeSubagents: boolean;
+  /** Who may use the team chat; absent is the default, cloud members only. */
+  agentChat?: AgentChat;
 };
+
+/** A team with its chat setting changed; the default is left out, as the host stores it. */
+export function withAgentChat(combo: Combo, agentChat: AgentChat): Combo {
+  const { agentChat: _previous, ...rest } = combo;
+  return agentChat === DEFAULT_AGENT_CHAT ? rest : { ...rest, agentChat };
+}
 
 export const EMPTY_COMBO: Combo = { workers: [], nativeSubagents: false };
 
 /** Who leads a team: a provider, and optionally its model and effort. */
-export type OrchestratorChoice = { resources?: MemberResourceSelection; provider: Provider; model?: string; effort?: string };
+export type OrchestratorChoice = { resources?: MemberResourceSelection; provider: Provider; model?: string; effort?: string; wanted?: WantedResources };
 
 /** A saved team: an orchestrator and its workers, ready to start a session with or apply to one. */
 export type TeamPreset = {
@@ -567,7 +742,66 @@ export type TeamPreset = {
   orchestrator: OrchestratorChoice;
   combo: Combo;
   updatedAt: number;
+  /** Where a team installed from a catalog came from. */
+  source?: TeamSource;
 };
+
+/** A catalog team as it was installed: what to compare a newer version with,
+ *  and how to tell the person changed it since (`contentHash` is of the team
+ *  as installed, in the form `teamContentHash` computes). */
+export type TeamSource = { catalogId: string; catalogName: string; entryId: string; version: string; contentHash: string };
+
+// ---------------------------------------------------------------------------
+// Team catalogs: git repositories of teams, helpers and skills
+// ---------------------------------------------------------------------------
+
+/** The catalog every ThingMaker starts with; the person may remove it. */
+export const DEFAULT_CATALOG_LOCATION = "Monteseu/thingmaker-teams";
+export const DEFAULT_CATALOG_ID = "default";
+
+/**
+ * A catalog the person added: any git repository, fetched with the git on
+ * this computer, so a private one works for whoever can clone it.
+ * `location` is as typed: `owner/name` (GitHub), an https URL, or an SSH one
+ * (`git@host:path` or `ssh://`). A token, when the person stored one for a
+ * server their git cannot sign in to, stays in the system keychain: only
+ * `hasToken` says it exists.
+ */
+export type CatalogSource = { id: string; location: string; branch?: string; isDefault: boolean; hasToken: boolean };
+
+/** Why a catalog could not be read. `detail` is git's own words, when it said any. */
+export type CatalogProblem = {
+  kind: "noAccess" | "notFound" | "gitMissing" | "network" | "invalid" | "other";
+  message: string;
+  detail: string | null;
+};
+
+/** A catalog as it was last fetched. `name`, `description`, `maintainer` and
+ *  `allowsSkills` come from its `thingmaker-catalog.json`. `refreshedAt` is unix ms. */
+export type CatalogStatus = {
+  source: CatalogSource;
+  name: string | null;
+  description: string | null;
+  maintainer: string | null;
+  allowsSkills: boolean;
+  refreshedAt: number | null;
+  counts: { teams: number; helpers: number; skills: number };
+  problem: CatalogProblem | null;
+};
+
+/** A skill a catalog carries: its folder under `skills/`, and its SKILL.md front matter. */
+export type CatalogSkill = { name: string; description: string; files: number; bytes: number };
+
+/**
+ * One thing a catalog offers. A team or helper file is passed on as `text`
+ * (its JSON, read and checked by the interface's team-file reader, the same
+ * one Import uses); a skill as `skill`. `path` is relative to the catalog's
+ * root, such as `teams/unity-crew.team.json` or `skills/unity-scene-tools`.
+ */
+export type CatalogItem = { catalogId: string; kind: "team" | "helper" | "skill"; path: string; text?: string; skill?: CatalogSkill };
+
+/** What `catalogSkillRead` shows before a skill is installed: its SKILL.md and the files beside it. */
+export type CatalogSkillPreview = { name: string; skillMd: string; files: string[] };
 
 export type JobStatus = "starting" | "running" | "waiting" | "succeeded" | "failed" | "cancelled";
 
@@ -613,6 +847,8 @@ export type JobView = {
   workerClosed?: boolean;
   /** Taken by a worker that had already done an earlier job, keeping its context. */
   warm?: boolean;
+  /** Started by a message from another agent, not by the orchestrator's `delegate`. */
+  chat?: boolean;
 };
 
 /** Emitted by the host on every job change. */
@@ -630,6 +866,7 @@ export const JOB_EVENT = "thingmaker://job";
 export type ProviderAuthStatus = {
   provider: Provider;
   loggedIn?: boolean;
+  setupRequired?: boolean;
   method?: string;
   account?: string;
   plan?: string;
@@ -804,7 +1041,7 @@ export type OnReport = "wait" | "continue";
 export type OnPlanChange = "tasks_auto" | "review" | "auto";
 /** Which orchestrator a goal runs on. `either` starts where it is and moves
  *  when the account it is on is spent; the other two pin it. */
-/** Who runs a Big Thing goal. Gemini cannot lead (it takes no session MCP server). */
+/** Who runs a Big Thing goal. Separate from ordinary saved-team leadership. */
 export type Orchestrator = "claude" | "codex" | "either";
 
 /** What the Claude account said about itself when it was last asked.
@@ -1139,6 +1376,45 @@ export type BigThingEvent =
 export const BIGTHING_EVENT = "thingmaker://bigthing";
 
 // ---------------------------------------------------------------------------
+// Crew: every open session at a glance (Home, the desktop widget and the
+// phone's home-screen widgets). The main window works the summary out from
+// the sessions it holds and publishes it; the host keeps the latest, shows it
+// in the widget window and forwards it to a paired phone. Titles and one-line
+// activity only: never transcripts, commands or file contents.
+// ---------------------------------------------------------------------------
+
+/** How a session stands, most urgent first. */
+export type CrewState = "needs" | "failed" | "working" | "turn" | "idle";
+
+export type CrewDigestSession = {
+  id: string;
+  workspaceId: string;
+  title: string;
+  project: string;
+  provider: Provider;
+  state: CrewState;
+  /** One line: what it is doing now, or why it stopped. */
+  line: string;
+  done: number;
+  total: number;
+  /** Helpers working beside the lead. */
+  helpers: number;
+};
+
+export type CrewDigest = {
+  /** Milliseconds since the epoch when it was worked out. */
+  at: number;
+  counts: { needs: number; failed: number; working: number; turn: number; idle: number };
+  /** The most urgent first, at most twelve. */
+  sessions: CrewDigestSession[];
+};
+
+/** The latest crew digest, from the host. */
+export const CREW_EVENT = "thingmaker://crew";
+/** The crew widget asked the main window to open a session. */
+export const CREW_OPEN_EVENT = "thingmaker://crew-open";
+
+// ---------------------------------------------------------------------------
 // Ultra-Review: a panel of models from several providers reviews one change,
 // then cross-examines its own findings (crates/.../ultrareview).
 // ---------------------------------------------------------------------------
@@ -1359,7 +1635,7 @@ export type TerminalEvent = { type: "output"; dataBase64: string } | { type: "ex
 
 export type TerminalOpened = { info: TerminalInfo; workspaceId: string; environmentNote: string };
 
-export type OpenSessionEntry = { handle: SessionHandle; workspaceId: string | null; root: string; agentSessionId: string; /** The main session's handle, for a side session. */ sideOf?: string };
+export type OpenSessionEntry = { localSetup?: LocalSessionSetup; handle: SessionHandle; workspaceId: string | null; root: string; agentSessionId: string; /** The main session's handle, for a side session. */ sideOf?: string };
 
 export type OutboxRecord = {
   requestId: string;
@@ -1379,7 +1655,9 @@ export type OutboxEntry = { record: OutboxRecord; agentSessionId: string | null;
 // Context sources and integration configuration (CTX-01, CFG-04..11)
 // ---------------------------------------------------------------------------
 
-export type SkillScope = "project" | "user";
+/** `thingmaker` is `~/.thingmaker/skills`: no agent reads it natively, the
+ *  member selector offers its skills to every agent, and it has no workspace. */
+export type SkillScope = "project" | "user" | "thingmaker";
 export type SkillEntry = {
   directoryName: string;
   scope: SkillScope;
@@ -1466,7 +1744,7 @@ export type ContextBundle = { id: string; name: string; instructions: string; re
 // Attachments and mentions (UX-06, UX-07)
 // ---------------------------------------------------------------------------
 
-export type MediaKind = "image" | "audio";
+export type MediaKind = "image" | "audio" | "document";
 export type AttachmentSnapshot = {
   id: string;
   name: string;
@@ -1477,6 +1755,7 @@ export type AttachmentSnapshot = {
   height?: number;
   blobPath: string;
   sourcePath?: string;
+  document?: { text: string; warnings: string[] };
 };
 export type AttachmentPreview = { id: string; mime: string; dataBase64: string };
 export type MentionMode = { mode: "path_reference" } | { mode: "copied_content"; startLine?: number; endLine?: number };
@@ -1615,7 +1894,22 @@ export type UiPrefs = {
   followUp: "queue" | "steer";
   /** Whether a newer ThingMaker found at startup is offered in a popup. Absent on older saves: on. */
   updateReminder?: boolean;
+  /** Save a private, readable context archive on a leader change. Absent means on. */
+  autoContinuity?: boolean;
+  /** Which end of a project's list receives new sessions, unless that project
+   *  chose its own from its menu. Absent means the end. */
+  newSessionsAtTop?: boolean;
 };
+
+/**
+ * One session's visible conversation, saved as immutable Markdown in
+ * ThingMaker's private data directory when its work moved to another leader.
+ * `parent` is the archive that session was itself handed, when it was a
+ * continuation: a line of hand-offs is read link by link, never copied.
+ */
+export type ContinuityArchive = { id: string; path: string; bytes: number; createdAtUnixMs: number; chars?: number; provider?: Provider; parent?: string | null };
+/** Character offsets count Unicode code points, matching the team reader. */
+export type ContinuityPage = { archive: ContinuityArchive; text: string; nextOffset: number | null; totalChars: number };
 
 /** A newer ThingMaker release than the running one (REL-03). */
 export type AvailableUpdate = { version: string; notes?: string; publishedAtUnixMs?: number };
@@ -1652,11 +1946,24 @@ export type NotificationSettings = {
   replySuggestionModel?: string;
   /** Missing means Claude, for settings saved before provider selection. */
   replySuggestionProvider?: Provider;
+  /** Independent of reply suggestions. Empty/unset means no dictation cleanup. */
+  voiceCleanupModel?: string;
+  voiceCleanupProvider?: Provider;
+  voiceInputDevice?: string;
   /** Hold off idle sleep while sessions, Big Things or team jobs work. */
   keepAwake: boolean;
   /** ...on battery too (off by default). */
   keepAwakeOnBattery: boolean;
+  /** The crew widget, a small always-on-top window outside the app. Off by default. */
+  crewWidget?: CrewWidgetMode;
+  /** Which corner of the screen it sits in. */
+  crewWidgetCorner?: CrewWidgetCorner;
+  /** A short chime when a session comes to need you or finishes its turn; follows quiet hours. On by default. */
+  crewChime?: boolean;
 };
+
+export type CrewWidgetMode = "always" | "needs" | "off";
+export type CrewWidgetCorner = "top_right" | "bottom_right" | "top_left" | "bottom_left";
 
 /** What renaming a project's folder updated besides the folder itself. */
 export type RenameReport = {
@@ -1737,26 +2044,27 @@ export type LoginEvent =
   | { type: "url"; url: string }
   | { type: "exited"; status: number | null; success: boolean; cancelled: boolean; timedOut: boolean };
 
-export type OpenResponse = { handle: SessionHandle; desktopSessionId: string; snapshot: Snapshot };
+export type LocalSessionSetup = { model: string; resources?: MemberResourceSelection | null };
+export type OpenResponse = { localSetup?: LocalSessionSetup; handle: SessionHandle; desktopSessionId: string; snapshot: Snapshot };
 
 /** A locally connected device whose screen can be previewed read-only. */
 export type ScreenDevice = { id: string; name: string; platform: "android" | "ios" };
 export type WebFrame = {
   storeUrl?: string | null; chrome?: "connected" | "disconnected"; pairingCode?: string; relayAddress?: string;
   lentTabs?: {key:string; title:string; url:string}[];
-  enabled: boolean; activity: string; revision: number; url: string; image: string | null;
+  enabled: boolean; activity: string; revision: number; navigation: number; url: string; image: string | null;
   choices: { label: string; value: string; selected: boolean }[];
 };
 export type WebAction =
   | { kind: "enable" | "frame" | "close" | "pair" | "unshare" | "listBrowse" }
-  | { kind: "attachBrowse"; key:string }
+  | { kind: "attachBrowse"; key:string; url:string }
   | { kind: "search"; query: string }
   | { kind: "open"; url: string }
-  | { kind: "click"; revision: number; x: number; y: number }
-  | { kind: "scroll"; revision: number; x: number; y: number; dy: number }
-  | { kind: "key"; revision: number; key: string }
-  | { kind: "select"; revision: number; value: string }
-  | { kind: "text"; revision: number; text: string };
+  | { kind: "click"; revision: number; navigation: number; x: number; y: number }
+  | { kind: "scroll"; revision: number; navigation: number; x: number; y: number; dy: number }
+  | { kind: "key"; revision: number; navigation: number; key: string }
+  | { kind: "select"; revision: number; navigation: number; value: string }
+  | { kind: "text"; revision: number; navigation: number; text: string };
 export type ScreenStreamEvent = { kind: "frame"; sequence: number; dataUrl: string } | { kind: "error"; message: string };
 /** A tool that live Android video needs. */
 export type ScreenTool = "adb" | "scrcpy" | "ffmpeg";
@@ -1808,7 +2116,15 @@ export const COMMANDS = {
   sessionCancel: "session_cancel",
   sessionSetConfigOption: "session_set_config_option",
   sessionStop: "session_stop",
+  continuitySave: "continuity_save",
+  continuityAttach: "continuity_attach",
+  continuityRead: "continuity_read",
   sessionListOpen: "session_list_open",
+  crewPublish: "crew_publish",
+  crewSummary: "crew_summary",
+  crewOpen: "crew_open",
+  crewWidgetFit: "crew_widget_fit",
+  crewWidgetReset: "crew_widget_reset",
   sessionArchive: "session_archive",
   sessionPin: "session_pin",
   sessionRename: "session_rename",
@@ -1818,6 +2134,7 @@ export const COMMANDS = {
   sessionSetReporting: "session_set_reporting",
   mcpOverview: "mcp_overview",
   memberResources: "member_resources_catalog",
+  importedSkillsSetup: "imported_skills_setup",
   mcpCatalog: "mcp_catalog",
   mcpParse: "mcp_parse",
   mcpInstall: "mcp_install",
@@ -1839,6 +2156,13 @@ export const COMMANDS = {
   localDelete: "local_delete",
   localAllowLoopback: "local_allow_loopback",
   localSetWindow: "local_set_window",
+  localImagesStatus: "local_images_status",
+  localImagesInstall: "local_images_install",
+  localImagesInstallCancel: "local_images_install_cancel",
+  localImagesPull: "local_images_pull",
+  localImagesPullCancel: "local_images_pull_cancel",
+  localImagesDelete: "local_images_delete",
+  localImagesTry: "local_images_try",
   accountsList: "accounts_list",
   accountAdd: "account_add",
   accountRename: "account_rename",
@@ -1915,9 +2239,13 @@ export const COMMANDS = {
   odysseyWorkspaceNotes: "odyssey_workspace_notes",
   sessionRecords: "session_records",
   openExternal: "open_external",
+  artifactViewShow: "artifact_view_show",
+  artifactViewBounds: "artifact_view_bounds",
+  artifactViewHide: "artifact_view_hide",
   providersStatus: "providers_status",
   providerSetLocation: "provider_set_location",
   providerLoginStart: "provider_login_start",
+  providerLoginTerminal: "provider_login_terminal",
   providerLoginCancel: "provider_login_cancel",
   providerModels: "provider_models",
   providerQuota: "provider_quota",
@@ -1926,6 +2254,7 @@ export const COMMANDS = {
   delegationComboSet: "delegation_combo_set",
   delegationDefaultComboGet: "delegation_default_combo_get",
   delegationDefaultComboSet: "delegation_default_combo_set",
+  delegationChat: "delegation_chat",
   delegationJobs: "delegation_jobs",
   delegationJobCancel: "delegation_job_cancel",
   delegationQuota: "delegation_quota",
@@ -1935,6 +2264,15 @@ export const COMMANDS = {
   workspacePick: "workspace_pick",
   revealInFinder: "reveal_in_finder",
   replySuggest: "reply_suggest",
+  voiceStatus: "voice_status",
+  voicePermission: "voice_permission",
+  voiceRemove: "voice_remove",
+  voiceDownload: "voice_download",
+  voiceCancelDownload: "voice_cancel_download",
+  voiceDevices: "voice_devices",
+  voiceStart: "voice_start",
+  voiceStop: "voice_stop",
+  voiceCleanup: "voice_cleanup",
   revealPath: "reveal_path",
   quickLook: "quick_look",
   settingsGet: "settings_get",
@@ -1993,6 +2331,10 @@ export const COMMANDS = {
   localImage: "local_image",
   workspaceRemove: "workspace_remove",
   workspaceWipeSessions: "workspace_wipe_sessions",
+  quickChatList: "quick_chat_list",
+  quickChatCreate: "quick_chat_create",
+  quickChatSetTemporary: "quick_chat_set_temporary",
+  quickChatDelete: "quick_chat_delete",
   workspaceRenameFolder: "workspace_rename_folder",
   attachmentPick: "attachment_pick",
   attachmentAddPaths: "attachment_add_paths",
@@ -2021,7 +2363,70 @@ export const COMMANDS = {
   remoteSendApk: "remote_send_apk",
   /** Phone only: the original of a picture it was sent as a thumbnail. */
   remoteImage: "remote_image",
+  /** Team catalogs. None of these is reachable from the phone. */
+  catalogSources: "catalog_sources",
+  catalogSourceAdd: "catalog_source_add",
+  catalogSourceRemove: "catalog_source_remove",
+  catalogRefresh: "catalog_refresh",
+  catalogTokenSet: "catalog_token_set",
+  catalogItems: "catalog_items",
+  catalogSkillRead: "catalog_skill_read",
+  catalogSkillInstall: "catalog_skill_install",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
 
+
+
+/** One message between two agents of a session. */
+export interface TeamChatMessage {
+  id: number;
+  from: string;
+  to: string;
+  fromName: string;
+  toName: string;
+  /** The sender's provider, for its mark beside the message. */
+  fromProvider: Provider;
+  text: string;
+  replyTo: number | null;
+  sentAt: number;
+  delivered: boolean;
+  error: string | null;
+}
+
+/**
+ * Why a session's agents can send no more: `paused` after too many messages
+ * in a row started work without the person writing (it resumes when they
+ * do), `full` once the session's total is spent.
+ */
+export type TeamChatStop = "paused" | "full";
+
+/**
+ * The host's record that it wrote an agent's message into a conversation,
+ * under the token that prompt carries. A prompt is shown as another agent's
+ * only when its token has one of these for the session it is in.
+ */
+export interface TeamChatReceipt {
+  token: string;
+  /** The sender's address: `orchestrator`, or a job id. */
+  from: string;
+  fromName: string;
+  fromProvider: Provider;
+  sentAt: number;
+}
+
+/** A session's agent chat as the host reports it. */
+export interface TeamChatView {
+  /** The messages of the team this session leads; none for a worker's. */
+  messages: TeamChatMessage[];
+  /** The agent messages written into this session's own conversation. */
+  received?: TeamChatReceipt[];
+  stopped?: TeamChatStop;
+  /** Messages in a row that may start work before the chat pauses. */
+  unpromptedLimit: number;
+  /** Messages one session's agents may exchange in all. */
+  messageLimit: number;
+}
+
+/** Emitted by the host when a session's agent chat changes; the payload names the session. */
+export const TEAM_CHAT_EVENT = "thingmaker://team-chat";

@@ -36,6 +36,8 @@ similar = "=3.2.0"
 portable-pty = "=0.9.0"
 toml_edit = "=0.25.13"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
+lopdf = { version = "=0.47.0", default-features = false }
+roxmltree = "=0.21.2"
 reqwest = { version = "=0.13.4", features = ["blocking", "json"] }
 regex = "=1.13.1"
 serde_yaml_ng = "=0.10.0"
@@ -45,4 +47,6 @@ tempfile = { workspace = true }
 libc = "=0.2.189"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+junction = { version = "=2.1.0", default-features = false }
+same-file = "=1.0.6"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }

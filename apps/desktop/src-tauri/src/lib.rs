@@ -94,6 +94,18 @@ pub fn run() {
     static LOG_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> = std::sync::OnceLock::new();
 
     let app = tauri::Builder::default()
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+                && let Some(state) = webview.try_state::<state::AppState>()
+            {
+                let mut sessions = state.web_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, session) in sessions.extract_if(|id, _| id.starts_with("browser-")) {
+                    if let Ok(session) = session {
+                        tauri::async_runtime::spawn(async move { session.lock().await.close().await; });
+                    }
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -117,6 +129,8 @@ pub fn run() {
             let resource_dir = app.path().resource_dir().ok();
             let state = state::AppState::initialize(&data_dir, resource_dir.as_deref())
                 .map_err(|error| format!("could not initialize desktop state: {error}"))?;
+            commands::member_resources::install_bundled_skills(state.home.as_deref());
+            app.manage(std::sync::Arc::new(thingmaker_voice::Service::new(&data_dir)));
             app.manage(state);
             app.manage(commands::screen_stream::ScreenStreams::default());
             titles::set_app(app.handle());
@@ -128,10 +142,20 @@ pub fn run() {
             // Big Thing runs in the host, whether or not a window is open.
             commands::bigthing::start(app.handle());
             commands::ultrareview::start(app.handle());
+            // Temporary quick chats a crash left behind.
+            commands::quick::mark_start();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(state) = handle.try_state::<state::AppState>() {
+                    commands::quick::delete_temporary(&state, true).await;
+                }
+            });
             // Holds off idle sleep while anything above is working.
             keep_awake::start(app.handle());
             // Phone access through the Cloudflare relay; off until turned on in Settings.
             remote::start(app.handle(), data_dir.clone());
+            // The crew widget, if Settings ask for it always.
+            commands::crew::apply_widget(app.handle());
 
             let show = MenuItem::with_id(app, "show", "Show ThingMaker", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit and stop local tasks", true, None::<&str>)?;
@@ -154,9 +178,30 @@ pub fn run() {
             tray.build(app)?;
             Ok(())
         })
+        .on_page_load(|window, payload| {
+            // React state is gone after navigation/reload. A sign-in process
+            // must not outlive the renderer that owns its terminal.
+            if window.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+                && let Some(state) = window.try_state::<state::AppState>()
+            {
+                let mut generation = state.auth_terminal_generation.lock().unwrap_or_else(|p| p.into_inner());
+                *generation += 1;
+                state.terminals.close_private();
+                state.auth_terminal_profiles.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            }
+        })
         .on_window_event(|window, event| {
+            if window.label() == commands::crew::WIDGET_LABEL {
+                commands::crew::window_event(window, event);
+                return;
+            }
             if window.label() != "main" {
                 return;
+            }
+            if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Focused(false))
+                && let Some(voice) = window.app_handle().try_state::<std::sync::Arc<thingmaker_voice::Service>>()
+            {
+                voice.cancel_capture();
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle().clone();
@@ -200,6 +245,10 @@ pub fn run() {
             commands::workspace::reveal_path,
             commands::workspace::quick_look,
             commands::wipe::workspace_wipe_sessions,
+            commands::quick::quick_chat_list,
+            commands::quick::quick_chat_create,
+            commands::quick::quick_chat_set_temporary,
+            commands::quick::quick_chat_delete,
             commands::rename::workspace_rename_folder,
             remote::remote_status,
             remote::remote_set_enabled,
@@ -231,6 +280,9 @@ pub fn run() {
             commands::session::session_stop,
             commands::web::web_control,
             commands::web::web_browser_open,
+            commands::artifact_view::artifact_view_show,
+            commands::artifact_view::artifact_view_bounds,
+            commands::artifact_view::artifact_view_hide,
             commands::session::session_list_open,
             commands::session::session_history,
             commands::session::session_token_usage,
@@ -246,6 +298,7 @@ pub fn run() {
             commands::terminal::save_text_file,
             commands::skills::context_sources_for_workspace,
             commands::member_resources::member_resources_catalog,
+            commands::member_resources::imported_skills_setup,
             commands::skills::config_read_file,
             commands::skills::config_write_file,
             commands::skills::skill_create,
@@ -258,6 +311,14 @@ pub fn run() {
             commands::runtime_env::runtime_env_list,
             commands::runtime_env::runtime_env_set,
             commands::runtime_env::runtime_env_remove,
+            commands::catalogs::catalog_sources,
+            commands::catalogs::catalog_source_add,
+            commands::catalogs::catalog_source_remove,
+            commands::catalogs::catalog_refresh,
+            commands::catalogs::catalog_token_set,
+            commands::catalogs::catalog_items,
+            commands::catalogs::catalog_skill_read,
+            commands::catalogs::catalog_skill_install,
             commands::review::workspace_image,
             commands::review::generated_image,
             commands::review::local_image,
@@ -306,6 +367,13 @@ pub fn run() {
             commands::local::local_delete,
             commands::local::local_allow_loopback,
             commands::local::local_set_window,
+            commands::local_images::local_images_status,
+            commands::local_images::local_images_install,
+            commands::local_images::local_images_install_cancel,
+            commands::local_images::local_images_pull,
+            commands::local_images::local_images_pull_cancel,
+            commands::local_images::local_images_delete,
+            commands::local_images::local_images_try,
             commands::accounts::accounts_list,
             commands::accounts::account_add,
             commands::accounts::account_rename,
@@ -385,14 +453,19 @@ pub fn run() {
             commands::providers::providers_status,
             commands::providers::provider_set_location,
             commands::providers::provider_login_start,
+            commands::providers::provider_login_terminal,
             commands::providers::provider_login_cancel,
             commands::providers::provider_models,
             commands::providers::provider_quota,
             commands::providers::provider_logout,
             commands::delegation::delegation_combo_get,
+            commands::continuity::continuity_save,
+            commands::continuity::continuity_attach,
+            commands::continuity::continuity_read,
             commands::delegation::delegation_combo_set,
             commands::delegation::delegation_default_combo_get,
             commands::delegation::delegation_default_combo_set,
+            commands::delegation::delegation_chat,
             commands::delegation::delegation_jobs,
             commands::delegation::delegation_job_cancel,
             commands::delegation::delegation_quota,
@@ -400,8 +473,22 @@ pub fn run() {
             commands::delegation::delegation_retry_policy_get,
             commands::delegation::delegation_retry_policy_set,
             commands::suggestions::reply_suggest,
+            commands::voice::voice_status,
+            commands::voice::voice_permission,
+            commands::voice::voice_remove,
+            commands::voice::voice_download,
+            commands::voice::voice_cancel_download,
+            commands::voice::voice_devices,
+            commands::voice::voice_start,
+            commands::voice::voice_stop,
+            commands::voice::voice_cleanup,
             commands::app::settings_get,
             commands::app::settings_set,
+            commands::crew::crew_publish,
+            commands::crew::crew_summary,
+            commands::crew::crew_open,
+            commands::crew::crew_widget_fit,
+            commands::crew::crew_widget_reset,
             commands::app::app_hide_to_tray,
             commands::app::app_quit,
             commands::app::confirm_dialog,
@@ -431,6 +518,13 @@ pub fn run() {
         .expect("error while building ThingMaker");
 
     app.run(|app, event| {
+        // Quitting from the app menu (⌘Q) goes through the same quit as the
+        // tray's, so temporary quick chats are deleted first. `app.exit` at
+        // its end comes back with a code and is let through.
+        if let RunEvent::ExitRequested { code: None, api, .. } = &event {
+            api.prevent_exit();
+            tauri::async_runtime::spawn(quit_and_stop(app.clone(), true));
+        }
         #[cfg(target_os = "macos")]
         if let RunEvent::Reopen { .. } = event {
             show_main_window(app);

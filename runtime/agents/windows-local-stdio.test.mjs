@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 
 test("AppContainer child receives stdin EOF and flushes stdout before execFile's callback", {
-  skip: process.platform !== "win32" || !process.env.THINGMAKER_WEB_TEST_DESKTOP,
+  skip: process.platform !== "win32" || !process.env.THINGMAKER_LOCAL_TEST_DESKTOP,
 }, async () => {
   const work = await mkdtemp(join(process.env.LOCALAPPDATA, "Packages/ThingMaker.LocalModels/AC/stdio-"));
   const node = join(work, "node.exe");
@@ -22,7 +22,7 @@ test("AppContainer child receives stdin EOF and flushes stdout before execFile's
       "if(err) throw err; if(out!==input) throw Error('Lost output');console.log('ok');});",
       "child.stdin.end(input);}",
     ].join("\n");
-    const { stdout } = await promisify(execFile)(process.env.THINGMAKER_WEB_TEST_DESKTOP, [
+    const { stdout } = await promisify(execFile)(process.env.THINGMAKER_LOCAL_TEST_DESKTOP, [
       "--thingmaker-appcontainer",node,"--import","data:text/javascript;base64,"+preload.toString("base64"),"-e",script
     ], { cwd: work, windowsHide: true, timeout: 20000 });
     assert.deepEqual(stdout.trim().split(/\s+/), ["ok","ok","ok"]);

@@ -53,11 +53,44 @@ pub struct NotificationSettings {
     pub reply_suggestion_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_suggestion_provider: Option<thingmaker_supervisor::agents::Provider>,
+    pub voice_cleanup_model: Option<String>,
+    pub voice_cleanup_provider: Option<thingmaker_supervisor::agents::Provider>,
+    pub voice_input_device: Option<String>,
     /// Hold off idle sleep while sessions, Big Things or team jobs work.
     pub keep_awake: bool,
     /// ...and on battery too. Off by default: an overnight run on battery
     /// is a flat battery in the morning.
     pub keep_awake_on_battery: bool,
+    /// The crew widget: a small always-on-top window outside the app. Off
+    /// until turned on; it is a window on someone's screen.
+    pub crew_widget: CrewWidgetMode,
+    pub crew_widget_corner: CrewWidgetCorner,
+    /// A short chime when a session needs you or finishes its turn. The
+    /// renderer plays it and keeps to the quiet hours above.
+    pub crew_chime: bool,
+}
+
+/// When the crew widget shows (Settings › Notifications).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewWidgetMode {
+    /// Whenever ThingMaker runs.
+    Always,
+    /// Only while a session needs you, stopped, or finished its turn.
+    Needs,
+    #[default]
+    Off,
+}
+
+/// Which corner of the screen the crew widget sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewWidgetCorner {
+    #[default]
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
 }
 
 impl Default for NotificationSettings {
@@ -77,8 +110,14 @@ impl Default for NotificationSettings {
             claude_orchestrator_effort: None,
             reply_suggestion_model: None,
             reply_suggestion_provider: None,
+            voice_cleanup_model: None,
+            voice_cleanup_provider: None,
+            voice_input_device: None,
             keep_awake: true,
             keep_awake_on_battery: false,
+            crew_widget: CrewWidgetMode::Off,
+            crew_widget_corner: CrewWidgetCorner::TopRight,
+            crew_chime: true,
         }
     }
 }
@@ -105,7 +144,9 @@ pub fn settings_get(state: State<'_, AppState>) -> CommandResult<NotificationSet
 }
 
 #[tauri::command]
-pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>) -> CommandResult<NotificationSettings> {
+pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>, app: AppHandle) -> CommandResult<NotificationSettings> {
+    // Choosing a corner puts a dragged widget back in it.
+    let corner_changed = load_settings(&state).crew_widget_corner != settings.crew_widget_corner;
     if !valid_clock(&settings.quiet_hours_start) || !valid_clock(&settings.quiet_hours_end) {
         return Err(DesktopError::io("quiet hours must be HH:MM (24-hour)"));
     }
@@ -123,12 +164,19 @@ pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>) 
     if [&settings.claude_orchestrator_model, &settings.claude_orchestrator_effort].iter().any(|value| value.as_ref().is_some_and(|text| text.len() > 128)) {
         return Err(DesktopError::io("the Claude model or effort is not a valid id"));
     }
+    if settings.voice_input_device.as_ref().is_some_and(|id| id.len() > 1024 || id.chars().any(char::is_control)) { return Err(DesktopError::io("invalid voice input device")); }
+    if settings.voice_cleanup_model.as_ref().is_some_and(|id| id.len() > 128 || id.chars().any(char::is_control)) { return Err(DesktopError::io("invalid voice cleanup model")); }
     if settings.reply_suggestion_model.as_ref().is_some_and(|model| model.len() > 128 || model.chars().any(char::is_control)) {
         return Err(DesktopError::io("invalid reply suggestion model"));
     }
     state
         .with_storage(|storage| storage.setting_set(SETTINGS_KEY, GLOBAL_SCOPE, &settings))
         .map_err(storage_error)?;
+    // The widget follows its setting at once.
+    if corner_changed {
+        super::crew::forget_position(&app);
+    }
+    super::crew::apply_widget(&app);
     Ok(settings)
 }
 
@@ -151,6 +199,16 @@ pub fn show_main_window(app: &AppHandle) {
 
 /// Stops every attached helper within a bounded budget, then exits.
 pub async fn quit_and_stop(app: AppHandle, stop_sessions: bool) {
+    // Pressing Quit twice must not run two quits side by side.
+    static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    // Temporary quick chats go with the app, whichever way it quits; any
+    // left by a crash are deleted at the next start.
+    if let Some(state) = app.try_state::<AppState>() {
+        let _ = tokio::time::timeout(Duration::from_secs(20), super::quick::delete_temporary(&state, false)).await;
+    }
     if stop_sessions
         && let Some(state) = app.try_state::<AppState>()
     {

@@ -1,11 +1,13 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import type { ContentBlock, Mention, Provider, ToolPatch } from "@thingmaker/contracts";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
+import type { AttachmentSnapshot, ContentBlock, Mention, Provider, ToolPatch } from "@thingmaker/contracts";
 import { PROVIDER_LABELS } from "@thingmaker/contracts";
 import { t } from "../i18n";
-import { useStore, isWorkerIn, sessionTitle, type SessionTab } from "../store";
+import { useStore, isWorkerIn, sessionTitle, sessionContinuation, type SessionTab } from "../store";
 import { api } from "../ipc";
 import { ConfigPickers } from "./ConfigPickers";
+import { ContinuityNotice } from "./ContinuityNotice";
+import { QuotaRecovery } from "./QuotaRecovery";
+import { useVoiceInput } from "./VoiceInput";
 import { PendingPrompt } from "./PendingPrompt";
 import { TeamChip } from "./TeamEditor";
 import { FilesPane } from "./FilesPane";
@@ -14,6 +16,7 @@ import { TerminalPane } from "./TerminalPane";
 import { AgentsPane } from "./AgentsPane";
 import { ContextPane } from "./ContextPane";
 import { ArtifactsPane } from "./ArtifactsPane";
+import { openArtifact, opensInPanel } from "../artifactView";
 import { ActivityBar } from "./ActivityBar";
 import { ToolGroup } from "./ToolGroup";
 import { ToolPayloads } from "./ToolPayloads";
@@ -25,9 +28,16 @@ import { ImagesPane } from "./ImagesPane";
 import { OdysseyPane } from "./OdysseyPane";
 import { UltraReviewPane, useUltraReviewLabel } from "./UltraReview";
 import { BigThingBand, BigThingTurnCard, SideNotesCard } from "./BigThingLinks";
+import { TeamChatBand, TeamChatTurn } from "./TeamChat";
+import { teamChatOf } from "../teamChatTurns";
 import { BackgroundTasksButton } from "./BackgroundTasks";
 import { bigThingTurnOf, splitSideNotes, userMessageText } from "../bigThingTurns";
-import { AttachmentThumb, BlockImage, InlineImage, workspaceImageRenderer } from "./InlineImage";
+import { DocumentWarnings } from "./DocumentWarnings";
+import { DocumentText } from "./DocumentText";
+import { useFileDrop } from "../fileDrop";
+import { BlockImage, InlineImage, workspaceImageRenderer } from "./InlineImage";
+import { AttachmentTiles, bytesLabel } from "./AttachmentChips";
+import { subscribeZoom } from "../zoom";
 import { remoteFull } from "../toolImages";
 import { Markdown, type PathHandler } from "../markdown";
 import { copiesItself, forkPointAt, splitNestedReports } from "../fork";
@@ -44,6 +54,7 @@ import { QueueStrip } from "./QueueStrip";
 import { ProviderMark } from "./ProviderMark";
 import { IconAgents, IconArrowUp, IconAt, IconBox, IconBranch, IconCheck, IconChevron, IconCopy, IconDots, IconEyeCheck, IconFolder, IconImage, IconPaperclip, IconSquare } from "./icons";
 import { withoutHandoff } from "../team";
+import { TemporaryChatButton, TemporaryChatNote } from "./TemporaryChat";
 
 import { suggestionMessages, suggestionKey, useReplySuggestion } from "../replySuggestion";
 
@@ -65,7 +76,7 @@ function copyText(text: string) {
   void navigator.clipboard?.writeText(text).catch(() => undefined);
 }
 
-function Blocks({ blocks, markdown, onLink, workspaceId }: { blocks: ContentBlock[]; markdown: boolean; onLink: (url: string) => void; workspaceId: string }) {
+function Blocks({ blocks, markdown, onLink, workspaceId, editIn }: { blocks: ContentBlock[]; markdown: boolean; onLink: (url: string) => void; workspaceId: string; editIn?: string }) {
   const setError = useStore((s) => s.setError);
   // Paths an agent names open in Finder (a file is shown selected) or in
   // Quick Look; neither runs or opens the file itself.
@@ -82,11 +93,9 @@ function Blocks({ blocks, markdown, onLink, workspaceId }: { blocks: ContentBloc
         switch (block.type) {
           case "text":
             return markdown ? (
-              <Markdown key={index} onCopyCode={copyText} onImage={workspaceImageRenderer(workspaceId)} onLink={onLink} onPath={onPath} source={block.text} />
+              <Markdown key={index} onCopyCode={copyText} onImage={workspaceImageRenderer(workspaceId, editIn)} onLink={onLink} onPath={onPath} source={block.text} />
             ) : (
-              <pre className="text" key={index}>
-                {block.text}
-              </pre>
+              <DocumentText text={block.text} key={index} />
             );
           case "image":
             return <BlockImage data={block.data} full={remoteFull((block as { thingmakerFull?: unknown }).thingmakerFull)} key={index} mimeType={block.mimeType} uri={block.uri} workspaceId={workspaceId} />;
@@ -177,7 +186,7 @@ function messageText(card: Extract<Card, { kind: "message" }>): string {
  */
 function EarlierConversation({ sessionId }: { sessionId: string }) {
   const session = useStore((s) => s.sessions[sessionId]);
-  const continuation = useStore((s) => (session?.snapshot.agentSessionId ? s.continuations[session.snapshot.agentSessionId] : undefined));
+  const continuation = useStore((s) => sessionContinuation(session, s.continuations));
   const earlier = useStore((s) => s.continuationHistory[sessionId]);
   const openSession = useStore((s) => s.openSession);
   const openUrl = useStore((s) => s.openUrl);
@@ -189,7 +198,7 @@ function EarlierConversation({ sessionId }: { sessionId: string }) {
       {messages.map((card) => (
         <article className={`card card-${card.message.role} card-earlier`} key={`earlier-${card.key}`}>
           {card.message.role !== "user" && <header className="small muted">{PROVIDER_LABELS[from]}</header>}
-          <Blocks blocks={shownBlocks(card)} markdown={card.message.role !== "user"} onLink={(url) => void openUrl(url)} workspaceId={session.workspaceId} />
+          <Blocks blocks={shownBlocks(card)} markdown={card.message.role !== "user"} onLink={(url) => (opensInPanel(url) ? openArtifact(url) : void openUrl(url))} workspaceId={session.workspaceId} />
         </article>
       ))}
       <div className="continued-divider small muted" role="separator">
@@ -237,7 +246,7 @@ function sameImages(a: ImageRef[] | undefined, b: ImageRef[] | undefined): boole
  * times a second, and redrawing — re-parsing the Markdown of — every visible
  * message on each update is what made a long session heavy to open.
  */
-const CardView = memo(
+export const CardView = memo(
   function CardView({ card, sessionId, images }: CardViewProps) {
     const workspaceId = useStore((s) => s.sessions[sessionId]?.workspaceId ?? "");
     const view = <CardBody card={card} sessionId={sessionId} />;
@@ -321,6 +330,24 @@ function ForkFromHere({ sessionId, cardKey }: { sessionId: string; cardKey: stri
   );
 }
 
+/**
+ * The person's own message. The right-hand bubble is always the person: no
+ * name over it. Its actions sit under it, shown on hover.
+ */
+function PersonMessage({ card, sessionId }: { card: Extract<Card, { kind: "message" }>; sessionId: string }) {
+  const workspaceId = useStore((s) => s.sessions[sessionId]?.workspaceId ?? "");
+  const openUrl = useStore((s) => s.openUrl);
+  return (
+    <div className="message-user">
+      <article className="card card-user" title={card.message.messageId}>
+        {card.message.contentUnknown && <span className="chip chip-warn small">{t("content not supplied")}</span>}
+        <Blocks blocks={shownBlocks(card)} markdown={false} onLink={(url) => (opensInPanel(url) ? openArtifact(url) : void openUrl(url))} workspaceId={workspaceId} />
+      </article>
+      <MessageActions card={card} sessionId={sessionId} />
+    </div>
+  );
+}
+
 function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
   // Narrow selections, so an update elsewhere in the session does not
   // redraw this card.
@@ -335,7 +362,7 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
     const projection = s.sessions[sessionId]?.projection;
     return projection?.plan?.key === card.key && (projection.foreground === "running" || projection.foreground === "awaiting_user");
   });
-  const onLink = (url: string) => void openUrl(url);
+  const onLink = (url: string) => (opensInPanel(url) ? openArtifact(url) : void openUrl(url));
   switch (card.kind) {
     case "message":
       // An answer is marked by its provider's logo in the gutter rather than
@@ -348,15 +375,25 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
             </span>
             <div className="card-content">
               {card.message.contentUnknown && <span className="chip chip-warn small">{t("content not supplied")}</span>}
-              <Blocks blocks={card.message.blocks} markdown onLink={onLink} workspaceId={workspaceId} />
+              <Blocks blocks={card.message.blocks} editIn={sessionId} markdown onLink={onLink} workspaceId={workspaceId} />
             </div>
             <MessageActions card={card} sessionId={sessionId} />
           </article>
         );
       }
       if (card.message.role === "user") {
-        // Big Thing's own prompts are not the user's words.
         const text = userMessageText(card);
+        // A message another agent of the team sent this one: an agent's
+        // words, drawn as an agent's once the host vouches for it.
+        const chat = teamChatOf(text);
+        if (chat) {
+          return (
+            <TeamChatTurn own={<PersonMessage card={card} sessionId={sessionId} />} sessionId={sessionId} token={chat.token}>
+              <Blocks blocks={[{ type: "text", text: chat.body }]} markdown onLink={onLink} workspaceId={workspaceId} />
+            </TeamChatTurn>
+          );
+        }
+        // Big Thing's own prompts are not the user's words.
         const turn = bigThingTurnOf(card.message.messageId, text);
         if (turn) return <BigThingTurnCard card={card} sessionId={sessionId} text={text} turn={turn} />;
         // Nor are the reports nested sessions passed on, or notes the side
@@ -366,19 +403,7 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
         if (nested.reports.length > 0) return <NestedReportsCard own={rest} reports={nested.reports} />;
         if (notes.length > 0) return <SideNotesCard notes={notes} own={rest} />;
       }
-      if (card.message.role === "user") {
-        // The right-hand bubble is always the person: no name over it. Its
-        // actions sit under it, shown on hover.
-        return (
-          <div className="message-user">
-            <article className="card card-user" title={card.message.messageId}>
-              {card.message.contentUnknown && <span className="chip chip-warn small">{t("content not supplied")}</span>}
-              <Blocks blocks={shownBlocks(card)} markdown={false} onLink={onLink} workspaceId={workspaceId} />
-            </article>
-            <MessageActions card={card} sessionId={sessionId} />
-          </div>
-        );
-      }
+      if (card.message.role === "user") return <PersonMessage card={card} sessionId={sessionId} />;
       return (
         <article className={`card card-${card.message.role}`}>
           <header className="small muted" title={card.message.messageId}>
@@ -390,7 +415,7 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
               </button>
             </span>
           </header>
-          <Blocks blocks={shownBlocks(card)} markdown onLink={onLink} workspaceId={workspaceId} />
+          <Blocks blocks={shownBlocks(card)} editIn={sessionId} markdown onLink={onLink} workspaceId={workspaceId} />
         </article>
       );
     case "tool": {
@@ -519,15 +544,19 @@ export function placeDocs(groups: CardGroup[], tools: Map<string, ToolPatch>, ro
   return placed;
 }
 
-function bytesLabel(n: number): string {
-  return n < 1024 * 1024 ? `${(n / 1024).toFixed(0)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`;
-}
-
-function toBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
+/**
+ * Sizes the composer to its text and lets it scroll only past its tallest.
+ * At a zoom such as 110% the measured height comes out a fraction of a pixel
+ * short of the text, which used to show scrollbars around a single line.
+ */
+export function fitComposer(element: HTMLTextAreaElement): void {
+  element.style.height = "auto";
+  const needed = element.scrollHeight;
+  element.style.height = `${needed}px`;
+  const tallest = Number.parseFloat(getComputedStyle(element).maxHeight);
+  // A whole line more than fits, not a rounding sliver.
+  const scrolls = Number.isFinite(tallest) && needed - tallest > 4;
+  element.style.overflowY = scrolls ? "auto" : "hidden";
 }
 
 /** The views kept behind one menu so the bar stays quiet. */
@@ -570,7 +599,7 @@ export const GROUPED_VIEWS: { id: SessionTab; label: string; icon: (props: { siz
     },
     icon: IconBox,
     get hint() {
-      return t("Files the run produced");
+      return t("Claude artifacts from this conversation");
     },
   },
   {
@@ -699,7 +728,12 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
   const focusToken = useStore((s) => s.focusComposerToken);
   const inspection = useStore((s) => (session ? s.inspections[session.workspaceId] : undefined));
   const storeTab = useStore((s) => s.sessionTab);
-  const tab: SessionTab = storeTab;
+  // A quick chat is only its conversation: no tabs, no other views.
+  const quick = useStore((s) => {
+    const workspaceId = s.sessions[sessionId]?.workspaceId;
+    return !!workspaceId && s.quickChats.some((chat) => chat.workspaceId === workspaceId);
+  });
+  const tab: SessionTab = quick ? "transcript" : storeTab;
   const setTab = useStore((s) => s.setSessionTab);
   // A document the agent loaded into Big Thing waits there until the tab is opened.
   const docWaiting = useStore((s) => Boolean(s.bigThingDoc[sessionId])) && tab !== "odyssey";
@@ -741,7 +775,8 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
    *  there once the cards are in. Set while a page is loading, so one reach of
    *  the top loads one page. */
   const growingRef = useRef<{ height: number; top: number } | null>(null);
-  const [dropping, setDropping] = useState(false);
+  const receiveAttachments = useCallback((files: AttachmentSnapshot[]) => addAttachments(sessionId, files), [sessionId, addAttachments]);
+  const fileDrop = useFileDrop(receiveAttachments, tab === "transcript" && !!session && session.projection.process !== "exited");
   const [mention, setMention] = useState<{ token: string; matches: string[]; index: number; truncated: boolean; copy: boolean } | null>(null);
 
   // The transcript follows new output only while it is scrolled to the
@@ -885,50 +920,21 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
     if (searchOpen) requestAnimationFrame(() => searchRef.current?.focus());
   }, [searchOpen]);
 
-  // OS drag-and-drop of files onto the window (UX-05): paths are validated,
-  // sniffed and snapshotted natively before they become attachments.
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let webview: ReturnType<typeof getCurrentWebview>;
-    try {
-      webview = getCurrentWebview();
-    } catch {
-      // Not running inside Tauri (tests); drag-and-drop is unavailable.
-      return;
-    }
-    webview
-      .onDragDropEvent((event) => {
-        if (event.payload.type === "enter" || event.payload.type === "over") setDropping(true);
-        else if (event.payload.type === "leave") setDropping(false);
-        else if (event.payload.type === "drop") {
-          setDropping(false);
-          const state = useStore.getState();
-          if (state.view.kind !== "session") return;
-          // A drop listener is webview-wide, so the tab that owns the drop
-          // gets it: the Big Thing tab reads a dropped Markdown plan, and a
-          // file dropped there must not also become an attachment.
-          if (state.sessionTab === "odyssey") return;
-          api
-            .attachmentAddPaths(event.payload.paths)
-            .then((snapshots) => addAttachments(sessionId, snapshots))
-            .catch(setError);
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => undefined);
-    return () => unlisten?.();
-  }, [sessionId, addAttachments, setError]);
-
   // Grow the composer with its content: one line when empty, up to seven,
   // then it scrolls. The bounds live in CSS (min-height/max-height); this
   // only measures the text, so the two cannot drift apart.
   useEffect(() => {
     const element = composerRef.current;
     if (!element) return;
-    element.style.height = "auto";
-    element.style.height = `${element.scrollHeight}px`;
+    fitComposer(element);
+    // A narrower window or a new zoom wraps the text again.
+    const refit = () => fitComposer(element);
+    window.addEventListener("resize", refit);
+    const stopZoom = subscribeZoom(refit);
+    return () => {
+      window.removeEventListener("resize", refit);
+      stopZoom();
+    };
   }, [draft, sessionId]);
 
   // Mention autocomplete: `@token` before the caret searches the workspace.
@@ -967,19 +973,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
     [mention, draft, sessionId, setDraft, addMention],
   );
 
-  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = [...(event.clipboardData?.files ?? [])];
-    if (files.length === 0) return;
-    event.preventDefault();
-    for (const file of files) {
-      file
-        .arrayBuffer()
-        .then((buffer) => api.attachmentAddBytes(file.name || "pasted-image", toBase64(buffer)))
-        .then((snapshot) => addAttachments(sessionId, [snapshot]))
-        .catch(setError);
-    }
-  };
-
   const filteredCards = useMemo(() => {
     if (!session) return [];
     const cards = session.projection.cards;
@@ -1009,6 +1002,17 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
     [lastSequence, session?.projection.cards.length, workspaceRoot],
   );
 
+  // Called before the early return so the hook order never changes; the
+  // mic sits beside Send and its panel above the composer bar.
+  const voice = useVoiceInput({
+    target: sessionId,
+    draft,
+    input: composerRef,
+    localOnly: session?.snapshot.provider === "local",
+    disabled: !session || !!session.inFlightRequestId || fileDrop.uploading || session.projection.attachment !== "attached" || session.projection.process === "exited",
+    onChange: (text) => { dismissSuggestion(); setDraft(sessionId, text); },
+  });
+
   if (!session) {
     return (
       <section className="panel session-panel">
@@ -1028,7 +1032,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
   const steerFirst = followUp === "steer" && canSteer;
   const sendKey = uiPrefs.enterSends ? "Enter" : "Shift+Enter";
   const hasInput = !!draft.trim() || attachments.length > 0 || mentions.length > 0;
-  const canSend = !inFlightRequestId && projection.attachment === "attached" && projection.process !== "exited";
+  const canSend = !inFlightRequestId && !fileDrop.uploading && projection.attachment === "attached" && projection.process !== "exited";
   // Only a submission that went wrong is worth a line under the prompt.
   const lastSubmission = [...projection.submissions.entries()].filter(([, entry]) => entry.state === "rejected" || entry.state === "outcome_unknown").at(-1);
   const mediaOk = { image: projection.capabilities?.promptImage ?? false, audio: projection.capabilities?.promptAudio ?? false };
@@ -1106,7 +1110,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
   ];
 
   return (
-    <section className={`panel session-panel ${dropping ? "drop-target" : ""}`}>
+    <section className={`panel session-panel ${fileDrop.dropping ? "drop-target" : ""} ${quick ? "session-quick" : ""}`} {...(tab === "transcript" ? fileDrop.handlers : {})}>
       <>
       <header className="session-header">
         <h2
@@ -1149,7 +1153,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
         )}
       </header>
 
-      <div className="tabs">
+      {!quick && <div className="tabs">
         {/* Only the real tabs are in the tablist; the trailing controls are a
             toggle and a menu, and claiming otherwise would mislead a reader
             using a screen reader. */}
@@ -1183,7 +1187,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             tab={tab}
           />
         )}
-      </div>
+      </div>}
       </>
       {active && <div aria-hidden="true" className="progress-line" />}
       {tab === "transcript" && (
@@ -1214,6 +1218,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             </div>
           )}
           <BigThingBand sessionId={sessionId} />
+          <TeamChatBand sessionId={sessionId} />
           <div aria-busy={active} className="transcript" ref={transcriptRef}>
             <EarlierConversation sessionId={sessionId} />
             {transcriptGroups.map((group, index, groups) => (
@@ -1292,7 +1297,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
       {tab === "terminal" && <TerminalPane workspaceId={session.workspaceId} />}
       {tab === "agents" && <AgentsPane sessionId={sessionId} />}
       {tab === "context" && <ContextPane sessionId={sessionId} />}
-      {tab === "artifacts" && <ArtifactsPane agentSessionId={session.snapshot.agentSessionId} workspaceId={session.workspaceId} />}
+      {tab === "artifacts" && <ArtifactsPane sessionId={sessionId} />}
       {tab === "images" && <ImagesPane sessionId={sessionId} />}
       {tab === "odyssey" && <OdysseyPane sessionId={sessionId} />}
       {tab === "ultrareview" && <UltraReviewPane sessionId={sessionId} />}
@@ -1301,16 +1306,22 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             stays visible however far the transcript has scrolled. */}
         <ActivityBar onOpenAgents={() => setTab("agents")} sessionId={sessionId} />
         {projection.plan && <PlanBar active={active} key={projection.plan.content.id} plan={projection.plan.content} />}
+        {quick && <TemporaryChatNote local={session.snapshot.provider === "local"} workspaceId={session.workspaceId} />}
         {/* The Big Thing view has no use for a prompt box: the run submits its
             own turns. The activity strip above stays, because background work
             outliving a turn is exactly what it is for. */}
         {tab !== "odyssey" && tab !== "ultrareview" && (
         <>
         <QueueStrip active={active} canSteer={canSteer} queue={projection.queue} sessionId={sessionId} />
+        {!isWorker && <QuotaRecovery sessionId={sessionId} />}
+        {!isWorker && <ContinuityNotice sessionId={sessionId} />}
         <NestedBanner sessionId={sessionId} />
         <NestedReportsStrip sessionId={sessionId} />
         <div className="composer-card">
-        {(attachments.length > 0 || mentions.length > 0) && (
+        {fileDrop.uploading && <span className="small muted" role="status">{t("Reading files…")}</span>}
+        {fileDrop.dropping && <span className="small" role="status">{t("Drop files to attach them")}</span>}
+        <AttachmentTiles files={attachments} onRemove={(id) => removeAttachment(sessionId, id)} warning={mediaOk.image ? undefined : t("runtime did not advertise image prompts")} />
+        {(attachments.some((a) => a.kind !== "image") || mentions.length > 0) && (
           <div className="attachment-strip">
             {mentions.map((m, index) => (
               <span
@@ -1331,18 +1342,17 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
                 </button>
               </span>
             ))}
-            {attachments.map((a) => (
-              <span className="attachment-chip" key={a.id} title={`${a.mime} · ${a.bytes} bytes · blake3 ${a.id.slice(0, 12)}`}>
-                {a.kind === "image" && <AttachmentThumb id={a.id} name={a.name} />}
+            {attachments.filter((a) => a.kind !== "image").map((a) => (
+              <span className={`attachment-chip${a.kind === "document" ? " attachment-chip-document" : ""}`} key={a.id} title={`${a.mime} · ${a.bytes} bytes · ${a.id.slice(0, 12)}`}>
                 <span className="small">
                   {a.name}
                   <span className="muted">
                     {" "}
                     · {bytesLabel(a.bytes)}
-                    {a.kind === "image" && a.width && a.height ? ` · ${a.width}×${a.height}` : ""}
                   </span>
                 </span>
-                {!mediaOk[a.kind] && <span className="chip small chip-warn">{a.kind === "image" ? t("runtime did not advertise image prompts") : t("runtime did not advertise audio prompts")}</span>}
+                {a.kind === "audio" && !mediaOk.audio && <span className="chip small chip-warn">{t("runtime did not advertise audio prompts")}</span>}
+                <DocumentWarnings attachment={a} />
                 <button aria-label={t("remove attachment {name}", { name: a.name })} className="link small" onClick={() => removeAttachment(sessionId, a.id)} type="button">
                   ×
                 </button>
@@ -1382,7 +1392,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             className="textarea"
             onChange={(event) => { dismissSuggestion(); setDraft(sessionId, event.target.value); }}
             onKeyDown={onKeyDown}
-            onPaste={onPaste}
+            onPaste={fileDrop.onPaste}
             aria-describedby={suggestion ? "reply-suggestion-hint" : undefined}
             placeholder={suggestion || (
               active
@@ -1401,9 +1411,10 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
           />
         </div>
         {suggestion && <span className="small muted" id="reply-suggestion-hint">{t("Tab to accept · Esc to dismiss")}</span>}
+        {voice.panel}
         <div className="composer-row">
           <button
-            aria-label={t("Attach media")}
+            aria-label={t("Attach files")}
             className="icon-button"
             disabled={!canSend}
             onClick={() =>
@@ -1412,7 +1423,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
                 .then((snapshots) => addAttachments(sessionId, snapshots))
                 .catch(setError)
             }
-            title={t("Attach PNG, JPEG, GIF, WebP, WAV or MP3 (8 files, 10 MiB each, 20 MiB total). Type @ to mention a file.")}
+            title={t("Attach images, audio, Markdown, JSON, TXT, DOCX or PDF (8 files, 10 MiB each, 20 MiB total). Type @ to mention a file.")}
             type="button"
           >
             <IconPaperclip />
@@ -1420,15 +1431,17 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
           <ContextRing sessionId={sessionId} />
           <ConfigPickers configOptions={configOptions} disabled={projection.process === "exited" || busy !== null} sessionId={sessionId} />
           {!configOptions && <span className="chip small">{t("the account's default model")}</span>}
-          {!localChat && <TeamChip disabled={projection.process === "exited"} sessionId={sessionId} />}
+          {!localChat && !quick && <TeamChip disabled={projection.process === "exited"} sessionId={sessionId} />}
           <PendingLocalResources sessionId={sessionId} />
           {session.snapshot.provider === "local" && <LocalBadge configOptions={configOptions} localChat={localChat} sessionId={sessionId} />}
           <span className="composer-spacer" />
+          {quick && <TemporaryChatButton workspaceId={session.workspaceId} />}
           {active && (
             <button aria-label={t("Cancel turn")} className="icon-button" onClick={() => void cancel(sessionId)} title={t("Cancel the current turn")} type="button">
               <IconSquare />
             </button>
           )}
+          {voice.mic}
           {active ? (
             <>
               {canSteer && (

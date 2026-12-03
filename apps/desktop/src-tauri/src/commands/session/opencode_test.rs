@@ -107,6 +107,7 @@ async fn check_access(model: &str, access: LocalAccess) {
     let selection = ResourceSelection {
         skills: vec!["skill:agents-user:palette".into()],
         mcps: vec!["mcp:project:selected".into()],
+        ..Default::default()
     };
     let verify_resources = model.contains("@opencode/");
     let memo = format!("FARO-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
@@ -120,6 +121,8 @@ async fn check_access(model: &str, access: LocalAccess) {
         };
         let opened = open_session(
             OpenRequest {
+                fork_source: None,
+                account_id: None,
                 workspace_id: record.id.clone(),
                 mode,
                 provider: Some(Provider::Local),

@@ -103,6 +103,11 @@ impl std::fmt::Debug for BeforePrompt {
 pub struct SessionActorConfig {
     pub target: LaunchTarget,
     pub launch: AgentLaunch,
+    /// Account fixed by the host at attachment creation, not a live global setting.
+    pub account_id: Option<String>,
+    /// Whether the host handed this attachment a team to lead (its own
+    /// `team` server). The snapshot says so.
+    pub leads_team: bool,
     pub environment: EnvironmentProfile,
     pub client: ClientIdentity,
     pub timeouts: Timeouts,
@@ -122,6 +127,9 @@ pub struct SessionActorConfig {
     /// Keeps generated skill-only plugins alive for this actor's lifetime.
     pub builtin_web: bool,
     pub resource_files: Option<Arc<tempfile::TempDir>>,
+    /// Dropping the last actor configuration closes its local team endpoint.
+    #[cfg(windows)]
+    pub local_team_lifetime: Option<Arc<tokio::sync::oneshot::Sender<()>>>,
     /// Closing the control pipe stops the Windows stdio bridge and its children.
     pub local_mcp_bridge: Option<Arc<tokio::process::ChildStdin>>,
 }
@@ -134,6 +142,8 @@ impl SessionActorConfig {
         Self {
             target,
             launch,
+            account_id: None,
+            leads_team: false,
             environment: EnvironmentProfile::trusted_local(),
             client: ClientIdentity::default(),
             timeouts: Timeouts::default(),
@@ -145,6 +155,8 @@ impl SessionActorConfig {
             before_prompt: None,
             builtin_web: false,
             resource_files: None,
+            #[cfg(windows)]
+            local_team_lifetime: None,
             local_mcp_bridge: None,
         }
     }
@@ -272,6 +284,11 @@ pub struct Snapshot {
     /// Which provider this attachment runs on. The renderer reads it to know
     /// which account a turn is charged to and which transcript to look in.
     pub provider: Provider,
+    pub account_id: Option<String>,
+    /// Whether this attachment has the tools to lead a team. A session
+    /// without them cannot be given one while it runs.
+    pub leads_team: bool,
+    pub web_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_access: Option<crate::agents::local::LocalAccess>,
     /// The agent's own id for the session, once `session/new` has answered.
@@ -401,7 +418,16 @@ impl std::fmt::Debug for SessionActor {
 impl SessionActor {
     /// Launches the agent, negotiates ACP and attaches the session. Returns
     /// only after the attachment is ready or has failed with a typed error.
-    pub async fn open(config: SessionActorConfig) -> Result<SessionActor, DesktopError> {
+    pub async fn open(mut config: SessionActorConfig) -> Result<SessionActor, DesktopError> {
+        // A Gemini attachment handed session-local MCP servers has to be on
+        // native ACP: the stream-json bridge cannot forward them. The host
+        // hands one only to a Gemini session that leads a team; this keeps
+        // the transport and the servers from disagreeing.
+        if !config.mcp_servers.is_empty()
+            && let AgentLaunch::Gemini(options) = &mut config.launch
+        {
+            options.native_acp = true;
+        }
         let launch = config.launch.clone();
         let session_id = launch.session_id();
         let mut environment = config.environment.clone();
@@ -413,13 +439,15 @@ impl SessionActor {
         }
         let spec = launch::launch_spec(&config.target, launch.arguments(), launch.root(), &environment, std::env::vars());
         let local_model = match &launch {
-            AgentLaunch::Claude(options) => options.local.as_ref().map(|local| {
+            // An image model is not Ollama's: there is nothing to release.
+            AgentLaunch::Claude(options) => options.local.as_ref().and_then(|local| {
                 use crate::agents::local::{LocalKind, ollama};
                 let variable = match local.kind {
                     LocalKind::Chat => ollama::ADDRESS_ENV,
                     LocalKind::Agent => "ANTHROPIC_BASE_URL",
+                    LocalKind::Image => return None,
                 };
-                (ollama::local_address(spec.env.get(variable).map(String::as_str)), local.served.clone())
+                Some((ollama::local_address(spec.env.get(variable).map(String::as_str)), local.served.clone()))
             }),
             AgentLaunch::Codex(options) if options.local => options.model.clone().map(|model| (crate::agents::local::ollama::address(), model)),
             _ => None,
@@ -454,6 +482,7 @@ impl SessionActor {
             tool_calls: BTreeMap::new(),
             detached: BTreeMap::new(),
             background: BTreeMap::new(),
+            background_watches: BTreeMap::new(),
             config_options: Value::Array(Vec::new()),
             available_commands: Vec::new(),
             pending_steers: BTreeSet::new(),
@@ -660,6 +689,7 @@ struct ActorState {
     detached: BTreeMap<String, DetachedCallState>,
     /// Background commands by task id.
     background: BTreeMap<String, BackgroundTask>,
+    background_watches: BTreeMap<String, tokio::task::AbortHandle>,
     config_options: Value,
     available_commands: Vec<AvailableCommand>,
     pending_steers: BTreeSet<String>,
@@ -997,11 +1027,12 @@ impl ActorState {
                 if found {
                     task.output_path = path.clone();
                 }
+                let watch = found && !task.native_lifecycle && task.state == BackgroundTaskState::Running;
                 if *task != before {
                     let task = task.clone();
                     self.emit(SessionEvent::BackgroundTask(task));
                 }
-                found
+                watch
             }
             None => {
                 // A replayed task started when its file was made, not now.
@@ -1033,17 +1064,20 @@ impl ActorState {
     /// Checks a background command's output file once a second — its size,
     /// and its last line when the size changed — until that line says how
     /// it ended, or the actor is gone.
-    fn watch_background(&self, task_id: String, path: String) {
+    fn watch_background(&mut self, task_id: String, path: String) {
         let path = std::path::PathBuf::from(path);
+        if !background::possible_task_output(&path) { return; }
         let internal = self.internal.clone();
-        tokio::spawn(async move {
+        let id = task_id.clone();
+        let watcher = tokio::spawn(async move {
             let mut seen: Option<u64> = None;
             let mut missing = 0u32;
             while !internal.is_closed() {
                 let file = path.clone();
                 let read = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, Option<String>, i64)> {
-                    if !background::is_task_output(&file) {
-                        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "task output unavailable"));
+                    let file = file.canonicalize()?;
+                    if !background::possible_task_output(&file) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not a task output"));
                     }
                     let meta = std::fs::metadata(&file)?;
                     let modified = meta.modified().map(unix_ms).unwrap_or_else(|_| now_unix_ms() as i64);
@@ -1063,22 +1097,27 @@ impl ActorState {
                             return;
                         }
                     }
-                    _ => {
-                        missing += 1;
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // A provider may create this file long after reporting its path.
+                        // Only its disappearance after a successful read is evidence of a stop.
+                        if seen.is_some() { missing += 1; }
                         if missing >= 10 {
                             let ending = "[its output file is gone]".to_string();
                             let _ = internal.send(Internal::BackgroundEnded { task_id, state: BackgroundTaskState::Stopped, exit_code: None, ending, ended_at_unix_ms: now_unix_ms() as i64 }).await;
                             return;
                         }
                     }
+                    _ => return,
                 }
                 time::sleep(Duration::from_secs(1)).await;
             }
         });
+        self.background_watches.insert(id, watcher.abort_handle());
     }
 
     /// Commands still running when the session ends end with it.
     fn end_background(&mut self, ending: &str) {
+        for watch in std::mem::take(&mut self.background_watches).into_values() { watch.abort(); }
         let now = now_unix_ms() as i64;
         let running: Vec<String> = self.background.values().filter(|task| task.state == BackgroundTaskState::Running).map(|task| task.task_id.clone()).collect();
         for id in running {
@@ -1111,6 +1150,7 @@ impl ActorState {
             && matches!(unknown.original_kind.as_str(), "async_task_spawned" | "async_task_progress" | "async_task_state_update")
         {
             if let Some(mut task) = background::native_update(&unknown.raw, &self.background, now_unix_ms() as i64) {
+                if let Some(watch) = self.background_watches.remove(&task.task_id) { watch.abort(); }
                 if let Some(input) = self.tool_calls.get(&task.tool_call_id).and_then(|patch| patch.raw_input.as_ref()) {
                     task.command = task.command.or_else(|| input.get("command").and_then(Value::as_str).map(str::to_string));
                 }
@@ -1405,6 +1445,12 @@ impl ActorState {
     async fn apply_session_config(&mut self) {
         let session_id = self.expected_session_id.clone();
         let timeout = self.config.timeouts.control;
+        let implicit_effort = match &self.launch {
+            AgentLaunch::Gemini(options) if options.native_acp => options.model.as_deref()
+                .and_then(|model| crate::agents::gemini::launch::native_model_selection(model, &self.offered_values("model")))
+                .and_then(|(_, effort)| effort),
+            _ => None,
+        };
         // The model is tried with a fallback because the preferred one can be
         // separately exhausted: Fable is billed against usage credits rather
         // than the subscription, so it runs out on its own schedule while the
@@ -1423,8 +1469,13 @@ impl ActorState {
             }
         }
         let mut wanted: Vec<(&'static str, String)> = Vec::new();
-        if let Some(effort) = self.launch.deferred_effort() {
-            wanted.push(("effort", effort.to_string()));
+        if let Some(effort) = self.launch.deferred_effort().map(str::to_string).or(implicit_effort) {
+            // Native Gemini advertises thought_level; other adapters use
+            // effort/reasoning_effort. Respect the returned protocol IDs.
+            let id = ["effort", "reasoning_effort", "thought_level"].into_iter()
+                .find(|id| self.config_options.as_array().is_some_and(|options| options.iter().any(|option| option["id"] == *id)))
+                .unwrap_or("effort");
+            wanted.push((id, effort));
         }
         wanted.push(("mode", self.launch.permission_mode_id().to_string()));
         for (id, value) in wanted {
@@ -1512,6 +1563,8 @@ impl ActorState {
         let offered = self.offered_values("model");
         match self.launch.provider() {
             Provider::Claude => claude::launch::offered_model(wanted, &offered).unwrap_or_else(|| wanted.to_string()),
+            Provider::Gemini if matches!(&self.launch, AgentLaunch::Gemini(options) if options.native_acp) =>
+                crate::agents::gemini::launch::native_model_selection(wanted, &offered).map(|(model, _)| model).unwrap_or_else(|| wanted.to_string()),
             _ => wanted.to_string(),
         }
     }
@@ -1563,13 +1616,18 @@ impl ActorState {
 
     /// Writes `session/prompt`. `reply` is the caller waiting on acceptance;
     /// the queue sends with none.
-    fn start_prompt(&mut self, session_id: String, request_id: String, blocks: Vec<Value>, reply: Option<Reply<SubmissionOutcome>>) {
+    fn start_prompt(&mut self, session_id: String, request_id: String, mut blocks: Vec<Value>, reply: Option<Reply<SubmissionOutcome>>) {
         self.flush_chunk();
         // The provider can emit tool updates before PromptWritten is handled.
         // Reset before dispatch so accepting the prompt cannot erase live tools.
         self.open_tools.clear();
         self.last_progress = Instant::now();
         self.submitted_prompts.insert(request_id.clone(), blocks.clone());
+        if let AgentLaunch::Gemini(options) = &self.launch
+            && let Some(guidance) = options.initial_prompt_prefix.as_deref()
+        {
+            blocks.insert(0, text_block(guidance));
+        }
         self.emit(SessionEvent::Submission {
             request_id: request_id.clone(),
             state: SubmissionState::Queued,
@@ -1725,6 +1783,30 @@ impl ActorState {
                         return true;
                     }
                 };
+                // A saved Gemini team may name a CLI model variant. Native
+                // ACP needs two options, applied in order off the actor loop.
+                if config_id == "model" && matches!(&self.launch, AgentLaunch::Gemini(options) if options.native_acp)
+                    && let Some((model, Some(level))) = value.as_str().and_then(|wanted|
+                        crate::agents::gemini::launch::native_model_selection(wanted, &self.offered_values("model")))
+                {
+                    let effort_id = ["thought_level", "effort", "reasoning_effort"].into_iter()
+                        .find(|id| !self.offered_values(id).is_empty()).unwrap_or("thought_level");
+                    if !self.offered_values(effort_id).contains(&level) {
+                        let _ = reply.send(Err(DesktopError::unsupported("This Gemini model does not offer the requested thinking level")));
+                        return true;
+                    }
+                    let transport = self.transport.clone();
+                    let internal = self.internal.clone();
+                    let timeout = self.config.timeouts.control;
+                    tokio::spawn(async move {
+                        let result = async {
+                            transport.request("session/set_config_option", json!({"sessionId":session_id,"configId":"model","value":model}), timeout).await?;
+                            transport.request("session/set_config_option", json!({"sessionId":session_id,"configId":effort_id,"value":level}), timeout).await
+                        }.await;
+                        let _ = internal.send(Internal::SetConfigResult { result, reply }).await;
+                    });
+                    return true;
+                }
                 let params = match errors::set_config_option_params(&session_id, &config_id, &value) {
                     Ok(params) => params,
                     Err(error) => {
@@ -1820,8 +1902,11 @@ impl ActorState {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
+            account_id: self.config.account_id.clone(),
+            leads_team: self.config.leads_team,
             handle: self.handle.clone(),
             provider: self.launch.provider(),
+            web_available: crate::integrations::member_resources::WEB_SUPPORTED && self.config.builtin_web,
             local_access: self.launch.local_access(),
             agent_session_id: self.agent_session_id.clone(),
             process: self.process,
@@ -1931,6 +2016,13 @@ impl ActorState {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     let agent_session_id = returned.unwrap_or_else(|| self.expected_session_id.clone());
+                    if self.launch.is_resume()
+                        && matches!(&self.launch, AgentLaunch::Gemini(options) if options.native_acp)
+                        && agent_session_id != self.expected_session_id
+                    {
+                        self.fail_bootstrap(DesktopError::not_ready("Antigravity did not load the requested conversation; reopen the original session")).await;
+                        return true;
+                    }
                     if agent_session_id != self.expected_session_id {
                         // On a new session the reservation was only a
                         // placeholder and the agent's own id is the expected
@@ -1967,6 +2059,10 @@ impl ActorState {
                 }
             },
             Internal::PromptWritten { request_id } => {
+                // Keep guidance available if dispatch failed before writing.
+                if let AgentLaunch::Gemini(options) = &mut self.launch {
+                    options.initial_prompt_prefix = None;
+                }
                 self.emit(SessionEvent::Submission {
                     request_id: request_id.clone(),
                     state: SubmissionState::Writing,
@@ -2160,6 +2256,7 @@ impl ActorState {
             Internal::StopBackgroundResult { task_id, result, reply } => {
                 let outcome = match result {
                     Ok(value) if value.get("stopped").and_then(Value::as_bool) == Some(true) => {
+                        if let Some(watch) = self.background_watches.remove(&task_id) { watch.abort(); }
                         if let Some(task) = self.background.get_mut(&task_id)
                             && task.state == BackgroundTaskState::Running
                         {
@@ -2178,6 +2275,7 @@ impl ActorState {
                 let _ = reply.send(outcome);
             }
             Internal::BackgroundEnded { task_id, state, exit_code, ending, ended_at_unix_ms } => {
+                self.background_watches.remove(&task_id);
                 if let Some(task) = self.background.get_mut(&task_id)
                     && !task.native_lifecycle
                     && task.state == BackgroundTaskState::Running
@@ -2373,7 +2471,9 @@ async fn run_loop(
     });
     state.set_process(ProcessState::Negotiating);
     let control = state.config.timeouts.control;
-    let handshake = capabilities::initialize_params(&state.config.client);
+    let claude_adapter = matches!(&state.config.launch, AgentLaunch::Claude(options)
+        if options.local.as_ref().is_none_or(|local| local.kind == crate::agents::local::LocalKind::Agent));
+    let handshake = capabilities::initialize_params(&state.config.client, claude_adapter);
     state.spawn_request("initialize", handshake, control, None, Internal::InitializeResult);
     let mut tick = time::interval(Duration::from_secs(1));
     let mut incoming_open = true;

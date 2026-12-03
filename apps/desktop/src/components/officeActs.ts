@@ -1,8 +1,10 @@
 /**
  * What the crew does when it is not working. A robot that is ready or done
  * stays at its desk; every IDLE_MS it may get up (ACT_CHANCE) and do
- * something in the office: pet the witch, nap on the sofa, get a drink or a
- * coffee, dance. It walks there through the aisles, does it for a while, and
+ * something in the office: pet the witch (or the tió), nap on the sofa, get a
+ * drink or a coffee, dance. The season adds its own (see SEASON_ACTS): at
+ * Christmas, a snowball fight, trying on the Santa hat, hitting the tió with a
+ * stick for presents, and hanging a bauble on the tree. It walks there through the aisles, does it for a while, and
  * walks back. The moment it has work again, it drops what it is doing and
  * goes back to its desk.
  *
@@ -13,17 +15,31 @@
 import { useEffect, useRef, useState } from "react";
 import type { CrewMember } from "./crew";
 
-export type Act = "pet" | "siesta" | "drink" | "coffee" | "dance";
+export type Act = "pet" | "siesta" | "drink" | "coffee" | "dance" | "snowball" | "hat" | "tio" | "tree";
 export type Point = { x: number; y: number };
-/** Where a robot is when it is off its desk: walking to the next point (taking `leg` seconds), or doing `act`. */
-export type Move = Point & { act: Act | null; walking: boolean; leg: number };
+/** Where a robot is when it is off its desk: walking to the next point (taking `leg` seconds), or doing `act`.
+ *  `depth` is the floor line it is drawn at for the whole leg (see `depthOf`): a desk whose front meets the
+ *  floor below that line hides it, one above it does not. */
+export type Move = Point & { act: Act | null; walking: boolean; leg: number; depth: number };
+
+/** How far behind its desk's front edge a robot sits: a seat is `SEAT_DEPTH` above the line where its desk meets the floor. */
+export const SEAT_DEPTH = 8;
+/** A desk's width, in room units (officeArt draws it). */
+const DESK_WIDTH = 44;
 
 /** How long a robot sits idle before it may get up, and how likely it is to. */
 export const IDLE_MS = 5000;
 export const ACT_CHANCE = 0.6;
 /** How long each act lasts. */
-export const ACT_MS: Record<Act, number> = { pet: 3500, siesta: 7000, drink: 3000, coffee: 3500, dance: 5000 };
+export const ACT_MS: Record<Act, number> = { pet: 3500, siesta: 7000, drink: 3000, coffee: 3500, dance: 5000, snowball: 5500, hat: 6000, tio: 4500, tree: 4000 };
+/** What the crew does all year round. */
 export const ACTS: readonly Act[] = ["pet", "siesta", "drink", "coffee", "dance"];
+/** What each season adds to it, for the props its decor puts in the room (see officeDecor). */
+export const SEASON_ACTS: Record<"halloween" | "christmas" | "none", readonly Act[]> = {
+  halloween: [],
+  christmas: ["snowball", "hat", "tio", "tree"],
+  none: [],
+};
 /** Room units a robot walks in a second. */
 const SPEED = 30;
 
@@ -40,13 +56,28 @@ export function actSpots(act: Act, dy: number): Point[] {
       return [{ x: 134, y: 249 + dy }, { x: 144, y: 255 + dy }];
     case "dance":
       return [{ x: 80, y: 272 + dy }, { x: 50, y: 276 + dy }, { x: 110, y: 272 + dy }, { x: 25, y: 268 + dy }];
+    // Christmas: across the open floor between the lead's desk and the first row, facing each other.
+    case "snowball":
+      return [{ x: 44, y: 104 }, { x: 118, y: 104 }, { x: 80, y: 102 }];
+    // By the sofa, where the hat lies.
+    case "hat":
+      return [{ x: 58, y: 244 + dy }];
+    // Beside the tió, stick in hand.
+    case "tio":
+      return [{ x: 38, y: 95 }];
+    // In front of the tree by the TV.
+    case "tree":
+      return [{ x: 116, y: 74 }, { x: 134, y: 77 }];
   }
 }
 
-/** The gaps between desk columns, and the two sides: where a robot can walk down past the desks. */
+/** The gaps between desk columns, and the two sides: where a robot can walk down past the desks. A side
+ *  that a desk reaches into (three desks to a row leave no room at the walls) is not an aisle. */
 export function aisles(xs: readonly number[]): number[] {
   const mids = xs.slice(1).map((x, i) => ((xs[i] as number) + x) / 2);
-  return [Math.max(14, (xs[0] as number) - 28), ...mids, Math.min(146, (xs[xs.length - 1] as number) + 28)];
+  const sides = [Math.max(14, (xs[0] as number) - 28), Math.min(146, (xs[xs.length - 1] as number) + 28)];
+  const clear = (x: number) => xs.every((desk) => Math.abs(desk - x) >= DESK_WIDTH / 2);
+  return [sides[0] as number, ...mids, sides[1] as number].filter(clear);
 }
 
 const nearest = (values: number[], x: number) => values.reduce((best, value) => (Math.abs(value - x) < Math.abs(best - x) ? value : best));
@@ -62,22 +93,49 @@ function tidy(points: Point[], from: Point): Point[] {
   return out;
 }
 
-/** From a desk's seat, out the front, along the row to an aisle, down it, and across to the spot. */
+/** From a desk's seat, sideways behind the desk to the nearest aisle, down it, and across to the spot.
+ *  A robot never walks through a desk: it goes round, so it is behind the desks it passes behind and in
+ *  front of the ones it passes in front of. */
 export function routeFromDesk(seat: Point, spot: Point, aisleXs: number[]): Point[] {
-  const front = seat.y + 20;
-  const aisle = nearest(aisleXs, spot.x);
-  return tidy([{ x: seat.x, y: front }, { x: aisle, y: front }, { x: aisle, y: spot.y }, spot], seat);
+  const aisle = nearest(aisleXs, seat.x);
+  return tidy([{ x: aisle, y: seat.y }, { x: aisle, y: spot.y }, spot], seat);
 }
 
-/** The way back: to an aisle, along it to the desk's row, across the front, and in to the seat. */
+/** The way back: across to the aisle beside the desk, along it to the desk's row, and in behind the desk to the seat. */
 export function routeToDesk(from: Point, seat: Point, aisleXs: number[]): Point[] {
-  const front = seat.y + 20;
-  const aisle = nearest(aisleXs, from.x);
-  return tidy([{ x: aisle, y: from.y }, { x: aisle, y: front }, { x: seat.x, y: front }, seat], from);
+  const aisle = nearest(aisleXs, seat.x);
+  return tidy([{ x: aisle, y: from.y }, { x: aisle, y: seat.y }, seat], from);
+}
+
+/** A route with a stop wherever a leg up or down an aisle crosses a row of desks (`deskLines`, where each
+ *  row's fronts meet the floor). Each leg then has one right depth: below the row it starts in front of,
+ *  above the row it is heading for. The walk is the same line, at the same speed. */
+export function throughRows(from: Point, points: Point[], deskLines: readonly number[]): Point[] {
+  const out: Point[] = [];
+  let last = from;
+  for (const point of points) {
+    if (point.x === last.x && point.y !== last.y) {
+      const down = point.y > last.y;
+      const crossed = deskLines.filter((line) => (down ? line > last.y && line < point.y : line < last.y && line > point.y));
+      crossed.sort((a, b) => (down ? a - b : b - a));
+      for (const line of crossed) out.push({ x: point.x, y: line });
+    }
+    out.push(point);
+    last = point;
+  }
+  return out;
+}
+
+/** The floor line a robot is drawn at while it walks from `from` to `to`: the higher of the two ends. A leg
+ *  stops at every row it crosses (`throughRows`), so between its ends the robot is below the upper end and
+ *  above the lower one: in front of the desks at the one, behind those at the other. */
+export function depthOf(from: Point, to: Point): number {
+  return Math.min(from.y, to.y);
 }
 
 type Latest = { crew: CrewMember[]; seats: Point[]; dy: number; aisleXs: number[] };
-type Options = { rng?: () => number; idleMs?: number; chance?: number; enabled?: boolean };
+/** `acts`: what the crew may get up to (ACTS by default; the scene adds the season's). */
+type Options = { rng?: () => number; idleMs?: number; chance?: number; enabled?: boolean; acts?: readonly Act[] };
 
 /** Runs the idle timers and the walks; publishes a robot's move, or null when it is back at its desk. */
 class Director {
@@ -147,12 +205,12 @@ class Director {
   private roll(key: string): void {
     const member = this.latest().crew.find((entry) => entry.key === key);
     if (!member || member.state === "working") return;
-    const { rng, chance } = this.options();
-    if (rng() >= chance) return this.wait(key);
+    const { rng, chance, acts } = this.options();
+    if (rng() >= chance || acts.length === 0) return this.wait(key);
     const { dy } = this.latest();
-    const first = Math.floor(rng() * ACTS.length);
-    for (let i = 0; i < ACTS.length; i += 1) {
-      const act = ACTS[(first + i) % ACTS.length] as Act;
+    const first = Math.floor(rng() * acts.length);
+    for (let i = 0; i < acts.length; i += 1) {
+      const act = acts[(first + i) % acts.length] as Act;
       const used = this.taken.get(act) ?? new Set<number>();
       const slot = actSpots(act, dy).findIndex((_, index) => !used.has(index));
       if (slot < 0) continue;
@@ -187,19 +245,23 @@ class Director {
   private walk(key: string, points: Point[], done: () => void): void {
     const acting = this.acting.get(key);
     if (!acting) return;
+    const deskLines = [...new Set(this.latest().seats.map((seat) => seat.y + SEAT_DEPTH))];
+    const legs = throughRows(acting.at, points, deskLines);
     const step = (i: number) => {
-      const next = points[i];
+      const next = legs[i];
       if (!next) return done();
-      const ms = Math.max(300, (Math.hypot(next.x - acting.at.x, next.y - acting.at.y) / SPEED) * 1000);
+      // A short leg (one stop at a row) keeps the pace of the walk it is part of.
+      const ms = (Math.hypot(next.x - acting.at.x, next.y - acting.at.y) / SPEED) * 1000;
+      const depth = depthOf(acting.at, next);
       acting.at = next;
-      this.publish(key, { ...next, act: null, walking: true, leg: ms / 1000 });
+      this.publish(key, { ...next, act: null, walking: true, leg: ms / 1000, depth });
       this.after(key, ms, () => step(i + 1));
     };
     step(0);
   }
 
   private perform(key: string, act: Act, spot: Point): void {
-    this.publish(key, { ...spot, act, walking: false, leg: 0 });
+    this.publish(key, { ...spot, act, walking: false, leg: 0, depth: spot.y });
     this.after(key, ACT_MS[act], () => this.home(key, false));
   }
 
@@ -232,8 +294,8 @@ export function useIdleActs(crew: CrewMember[], seats: Point[], dy: number, xs: 
   const aisleXs = aisles(xs);
   const latest = useRef<Latest>({ crew, seats, dy, aisleXs });
   latest.current = { crew, seats, dy, aisleXs };
-  const settings = useRef<Required<Options>>({ rng: Math.random, idleMs: IDLE_MS, chance: ACT_CHANCE, enabled: true });
-  settings.current = { rng: options.rng ?? Math.random, idleMs: options.idleMs ?? IDLE_MS, chance: options.chance ?? ACT_CHANCE, enabled: options.enabled ?? true };
+  const settings = useRef<Required<Options>>({ rng: Math.random, idleMs: IDLE_MS, chance: ACT_CHANCE, enabled: true, acts: ACTS });
+  settings.current = { rng: options.rng ?? Math.random, idleMs: options.idleMs ?? IDLE_MS, chance: options.chance ?? ACT_CHANCE, enabled: options.enabled ?? true, acts: options.acts ?? ACTS };
   const director = useRef<Director | null>(null);
   const enabled = settings.current.enabled;
 

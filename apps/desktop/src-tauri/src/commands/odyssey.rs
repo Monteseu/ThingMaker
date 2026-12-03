@@ -24,7 +24,7 @@ use crate::state::AppState;
 
 /// The protocol the briefing points the model at. Kept next to the code that
 /// implements it, and gated by `odysseySkill.test.ts` against drifting from it.
-const SKILL_MD: &str = include_str!("../../../../../runtime/skills/big-thing/SKILL.md");
+pub(crate) const SKILL_MD: &str = include_str!("../../../../../runtime/skills/big-thing/SKILL.md");
 
 /// The delegate a Claude orchestrator raises
 /// (docs/plans/odyssey.md §12.9).
@@ -642,8 +642,10 @@ pub fn odyssey_claude_preflight(state: State<'_, AppState>) -> CommandResult<Cla
     // whether the account has room. A spent account is no place to move a run.
     let home = state.home.clone().unwrap_or_default();
     let script = resolved.prefix_args.first().map(std::path::PathBuf::from).unwrap_or_default();
+    let folder = state.try_account_folder(Provider::Claude, None)?;
     if let Some(binary) = thingmaker_supervisor::agents::claude::usage_probe::locate_claude_binary(&script, &home)
-        && let Ok(snapshot) = thingmaker_supervisor::agents::claude::usage_probe::read_quota(&binary, state.account_folder(thingmaker_supervisor::agents::Provider::Claude, None).as_deref(), std::time::Duration::from_secs(20))
+        && super::providers::can_probe_quota()
+        && let Ok(snapshot) = thingmaker_supervisor::agents::claude::usage_probe::read_quota(&binary, folder.as_deref(), std::time::Duration::from_secs(20))
     {
         if let Some(delegation) = state.delegation.get() {
             delegation.note_quota(snapshot.clone());
@@ -660,7 +662,7 @@ pub fn odyssey_claude_preflight(state: State<'_, AppState>) -> CommandResult<Cla
     }
     // Without it, the model list: slower, and it proves sign-in only.
     let scratch = state.data_dir.join("provider-probe");
-    match auth::read_models(&resolved.program, &resolved.prefix_args, &scratch, std::time::Duration::from_secs(45)) {
+    match auth::read_models_for_account(&resolved.program, &resolved.prefix_args, &scratch, folder.as_deref(), std::time::Duration::from_secs(45)) {
         Ok(models) if !models.is_empty() => Ok(ClaudeAccountStatus { available: true, reset_at_unix: None, message: None, problem: None }),
         Ok(_) => Ok(ClaudeAccountStatus {
             available: false,
@@ -817,6 +819,13 @@ pub struct CreateRequest {
 
 #[tauri::command]
 pub fn odyssey_create(request: CreateRequest, state: State<'_, AppState>) -> CommandResult<OdysseyView> {
+    use thingmaker_supervisor::bigthing::engine::validate_goal_leadership;
+    validate_goal_leadership(request.provider, request.team.as_ref())?;
+    if let Some(agent) = request.agent_session_id.as_deref()
+        && let Some(record) = state.with_storage(|storage| storage.session_by_agent_id(&request.workspace_id, agent)).map_err(storage_error)?
+    {
+        validate_goal_leadership(Some(record.provider), request.team.as_ref())?;
+    }
     // The goal is created for a live session, so its desktop row is upserted
     // rather than required: the catalog may not have reconciled it yet.
     let session_id = match &request.agent_session_id {
@@ -862,6 +871,9 @@ pub struct EditGoalRequest {
 
 #[tauri::command]
 pub fn odyssey_edit_goal(request: EditGoalRequest, state: State<'_, AppState>) -> CommandResult<OdysseyRecord> {
+    if let Some(team) = request.edit.team.as_ref() {
+        thingmaker_supervisor::bigthing::engine::validate_goal_leadership(None, team.as_ref())?;
+    }
     state.with_storage(|storage| storage.odyssey_edit_goal(&request.id, &request.edit)).map_err(storage_error)
 }
 

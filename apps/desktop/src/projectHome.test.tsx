@@ -52,6 +52,7 @@ beforeEach(() => {
     repoInfo: { w1: { head: "main", detached: false, ahead: 0, behind: 0 } },
     providers: [{ provider: "claude", resolved: {}, auth: { loggedIn: true } }],
     teamPresets: [preset],
+    projectTeamPresetIds: {},
     sessions: {},
     sessionDefaults: {},
     providerModels: {},
@@ -73,6 +74,34 @@ describe("a project's home", () => {
     expect(openSession).toHaveBeenCalledWith("w1", { mode: "new" }, "claude", { message: "Add the reward ladder" });
   });
 
+  it("preselects the project team and lets the composer start this session without it", () => {
+    const openSession = vi.fn(async () => undefined);
+    const openSessionWithPreset = vi.fn(async () => undefined);
+    useStore.setState({ openSession, openSessionWithPreset, projectTeamPresetIds: { w1: preset.id } } as never);
+    render(<WorkspaceView workspaceId="w1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(openSessionWithPreset).toHaveBeenCalledWith("w1", preset, undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Big Brain" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "No team" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(openSession).toHaveBeenCalledWith("w1", { mode: "new" }, "claude", {});
+    expect(useStore.getState().projectTeamPresetIds).toEqual({ w1: preset.id });
+  });
+
+  it("loads the saved project team for a default launch and falls back when the preset is missing", async () => {
+    useStore.setState({ sessionDefaults: { claude: { model: "haiku" } } });
+    const edited = { ...preset, orchestrator: { provider: "codex", model: "gpt-test", effort: "high" } };
+    calls.api.prefGet = vi.fn(async (key) => ({ teamPresets: [edited], projectTeamPresets: { w1: preset.id, w2: "removed" } })[key as "teamPresets" | "projectTeamPresets"]);
+    calls.api.sessionOpen = vi.fn(() => new Promise(() => undefined));
+    await useStore.getState().loadTeamPresets();
+    void useStore.getState().openSession("w1", { mode: "new" });
+    expect(calls.api.sessionOpen).toHaveBeenLastCalledWith({ workspaceId: "w1", mode: { mode: "new" }, provider: "codex", model: "gpt-test", reasoningEffort: "high", combo: preset.combo });
+    void useStore.getState().openSession("w1", { mode: "new" }, "claude");
+    expect(calls.api.sessionOpen).toHaveBeenLastCalledWith({ workspaceId: "w1", mode: { mode: "new" }, provider: "claude", model: "haiku" });
+    void useStore.getState().openSession("w2", { mode: "new" });
+    expect(calls.api.sessionOpen).toHaveBeenLastCalledWith({ workspaceId: "w2", mode: { mode: "new" }, provider: "claude", model: "haiku" });
+  });
+
   it("starts with the chosen team", () => {
     const openSessionWithPreset = vi.fn(async () => undefined);
     useStore.setState({ openSessionWithPreset } as never);
@@ -80,7 +109,7 @@ describe("a project's home", () => {
     fireEvent.click(screen.getByRole("button", { name: "Set team" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Big Brain" }));
     fireEvent.click(screen.getByRole("button", { name: "Start session" }));
-    expect(openSessionWithPreset).toHaveBeenCalledWith("w1", preset, undefined, undefined);
+    expect(openSessionWithPreset).toHaveBeenCalledWith("w1", preset, undefined);
   });
 
   it("distinguishes local chat and agent choices and starts the selected harness with its resources", async () => {
@@ -89,7 +118,7 @@ describe("a project's home", () => {
     useStore.setState({
       openSession,
       providers: [{ provider: "local", resolved: {}, auth: { loggedIn: true } }],
-      providerModels: { local: [{ ...localModel, id: "@chat/qwen2.5-coder:7b" }, { ...localModel, id: "@agent/qwen2.5-coder:7b" }] },
+      providerModels: { local: [{ ...localModel, id: "@chat/qwen2.5-coder:7b" }, { ...localModel, id: "@agent/qwen2.5-coder:7b" }, { ...localModel, id: "@agent/@codex/qwen2.5-coder:7b", name: "qwen2.5-coder:7b · Codex" }] },
       loadProviderModels: vi.fn(async () => []),
     } as never);
     render(<WorkspaceView workspaceId="w1" />);
@@ -112,6 +141,46 @@ describe("a project's home", () => {
       localAccess: "user", model: "@agent/@codex/qwen2.5-coder:7b", resources: { skills: ["skill:user:probe"], mcps: [] },
     });
     expect((screen.getByLabelText("Agent permissions") as HTMLSelectElement).value).toBe("sandbox");
+  });
+
+  it("offers local image models as a group of their own, and starts on one without Ollama", () => {
+    const openSession = vi.fn(async () => undefined);
+    const flux = { id: "@image/flux2-klein-4b", name: "FLUX.2 [klein] 4B", description: "Image · 4.6 GB · Apache 2.0", needsCredits: false, efforts: [], inputImage: true, isDefault: false };
+    useStore.setState({
+      openSession,
+      // Ollama is not installed: only the image model is listed.
+      providers: [{ provider: "claude", resolved: {}, auth: { loggedIn: true } }, { provider: "local", problem: "Ollama is not installed." }],
+      providerModels: { local: [flux] },
+      loadProviderModels: vi.fn(async () => []),
+    } as never);
+    render(<WorkspaceView workspaceId="w1" />);
+    fireEvent.click(screen.getByTitle("Provider and model"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Local Models" }));
+    expect(screen.getByText("Image", { selector: ".home-choice-label" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "FLUX.2 [klein] 4B · Image" }));
+    expect(screen.getByTitle("Provider and model").textContent).toContain("FLUX.2 [klein] 4B · Image");
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(openSession).toHaveBeenCalledWith("w1", { mode: "new" }, "local", { model: "@image/flux2-klein-4b" });
+  });
+
+  it("lets a Claude Code session leave Local images out under Skills and connections", async () => {
+    const openSession = vi.fn(async () => undefined);
+    const flux = { id: "@image/flux2-klein-4b", name: "FLUX.2 [klein] 4B", description: "Image · 4.6 GB · Apache 2.0", needsCredits: false, efforts: [], inputImage: true, isDefault: false };
+    useStore.setState({
+      openSession,
+      providers: [{ provider: "claude", resolved: {}, auth: { loggedIn: true } }],
+      providerModels: { local: [flux] },
+      loadProviderModels: vi.fn(async () => []),
+    } as never);
+    calls.api.memberResources = vi.fn(async () => ({ entries: [{ name: "Local images", id: "mcp:builtin:local-images", kind: "mcp", group: "builtin", available: true }], notes: [] }));
+    render(<WorkspaceView workspaceId="w1" />);
+    fireEvent.click(screen.getByText("Skills and connections", { selector: "summary" }));
+    expect(screen.getByText(/Includes Local images/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Resource mode"), { target: { value: "custom" } });
+    fireEvent.click(screen.getByRole("button", { name: /MCPs/ }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Local images" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(openSession).toHaveBeenLastCalledWith("w1", { mode: "new" }, "claude", { resources: { skills: [], mcps: [] } });
   });
 
   it("lists recent sessions, folds the rest, and opens one from its row", () => {

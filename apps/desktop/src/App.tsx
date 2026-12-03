@@ -7,6 +7,8 @@ import { Sidebar } from "./components/Sidebar";
 import { WorkspaceView } from "./components/WorkspaceView";
 import { SessionPanel } from "./components/SessionPanel";
 import { OfficePane } from "./components/OfficePane";
+import { ArtifactPanel } from "./components/ArtifactPanel";
+import { ZoomIndicator } from "./components/ZoomIndicator";
 import { UpdatePrompt } from "./components/AppUpdate";
 import { StartingPanel } from "./components/StartingPanel";
 import { SignInPanel } from "./components/SignInPanel";
@@ -15,6 +17,8 @@ import { AttentionBanner, CloseRequestDialog, LockedResumeDialog } from "./compo
 import { useKeyboardShortcuts } from "./shortcuts";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TeamsView } from "./components/TeamsView";
+import { HomeView } from "./components/HomeView";
+import { useCrewPublisher } from "./crewPublisher";
 import { CommandPalette } from "./components/CommandPalette";
 import { IconFolder, IconKey } from "./components/icons";
 import { t } from "./i18n";
@@ -68,6 +72,12 @@ function WelcomeCard() {
           <dd>{t("switch sessions")}</dd>
           <dt>{MOD_KEY}B</dt>
           <dd>{t("toggle sidebar")}</dd>
+          {!IS_REMOTE && (
+            <>
+              <dt>{MOD_KEY}+ / −</dt>
+              <dd>{t("zoom in or out ({key} goes back to 100%)", { key: `${MOD_KEY}0` })}</dd>
+            </>
+          )}
         </dl>
         <p className="small muted">
           {executionBefore}
@@ -105,10 +115,55 @@ export function App() {
   const reducedMotion = useStore((s) => s.uiPrefs.reducedMotion);
   const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
   const setView = useStore((s) => s.setView);
+  // A quick chat's session gets the whole width: no side pane.
+  const quickSession = useStore((s) => {
+    if (s.view.kind !== "session") return false;
+    const workspaceId = s.sessions[s.view.sessionId]?.workspaceId;
+    return !!workspaceId && s.quickChats.some((chat) => chat.workspaceId === workspaceId);
+  });
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+  // The desktop widget and a paired phone follow the crew from here.
+  useCrewPublisher(!IS_REMOTE);
+
+  // On the phone, a crew widget on the home screen opens the app on a
+  // session (CrewWidgets.kt), or on Home. The session may not have arrived
+  // yet after a cold start, so it waits for it a little.
+  useEffect(() => {
+    if (!IS_REMOTE) return;
+    const page = window as unknown as { __thingmakerOpenSession?: (id: string) => void; __thingmakerPendingSession?: string };
+    const openFromWidget = (id: string) => {
+      const go = () => {
+        const state = useStore.getState();
+        if (id === "home") {
+          state.setView({ kind: "home" });
+          return true;
+        }
+        if (!state.sessions[id]) return false;
+        state.selectSession(id);
+        return true;
+      };
+      if (go()) return;
+      const stop = useStore.subscribe(() => {
+        if (go()) {
+          stop();
+          clearTimeout(timer);
+        }
+      });
+      const timer = setTimeout(() => {
+        stop();
+        useStore.getState().setView({ kind: "home" });
+      }, 20_000);
+    };
+    page.__thingmakerOpenSession = openFromWidget;
+    const pending = page.__thingmakerPendingSession;
+    if (pending) {
+      delete page.__thingmakerPendingSession;
+      openFromWidget(pending);
+    }
+  }, []);
 
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   useKeyboardShortcuts();
@@ -153,6 +208,12 @@ export function App() {
           <ErrorBoundary label={t("top bar")}>
             <TopBar />
           </ErrorBoundary>
+          {/* Under the top bar, beside the conversation: the artifact panel is a native view and would cover anything over it. */}
+          {!IS_REMOTE && (
+            <div className="zoom-anchor">
+              <ZoomIndicator />
+            </div>
+          )}
           {error && (
             <div className="banner banner-error" role="alert">
               <strong>{error.code}</strong> {error.message}
@@ -178,16 +239,22 @@ export function App() {
               {view.kind === "session" && (
                 <div className="session-split">
                   <SessionPanel key={view.sessionId} sessionId={view.sessionId} />
-                  {!IS_REMOTE && <OfficePane key={`office-${view.sessionId}`} sessionId={view.sessionId} />}
+                  {!IS_REMOTE && !quickSession && <OfficePane key={`office-${view.sessionId}`} sessionId={view.sessionId} />}
                 </div>
               )}
               {view.kind === "starting" && <StartingPanel />}
               {view.kind === "signin" && <SignInPanel />}
               {view.kind === "settings" && <SettingsPanel />}
               {view.kind === "teams" && <TeamsView />}
+              {view.kind === "home" && <HomeView />}
             </ErrorBoundary>
           </div>
         </section>
+        {!IS_REMOTE && (
+          <ErrorBoundary label={t("Artifact")}>
+            <ArtifactPanel />
+          </ErrorBoundary>
+        )}
       </div>
     </div>
   );

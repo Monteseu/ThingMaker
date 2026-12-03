@@ -15,6 +15,7 @@ use thingmaker_supervisor::{
     DecimalId, DesktopError, SessionHandle,
     acp::{LaunchTarget, SessionId},
     delegation::Combo,
+    integrations::member_resources::ResourceSelection,
     agents::{
         PermissionStance, Provider,
         claude::launch::{CLAUDE_ORCHESTRATOR_EFFORT, CLAUDE_ORCHESTRATOR_FALLBACK, CLAUDE_ORCHESTRATOR_MODEL, ClaudeLaunchOptions},
@@ -24,8 +25,8 @@ use thingmaker_supervisor::{
     },
     security::EnvironmentProfile,
     storage::{
-        content_hash,
-        workspaces::{ArchiveState, SessionOrigin, SessionRecord, TrustState, WorkspaceRecord},
+        Storage, content_hash,
+        workspaces::{ArchiveState, SESSION_ACCOUNT, SessionOrigin, SessionRecord, TrustState, WorkspaceRecord},
     },
     supervisor::{
         AgentLaunch, EnqueueOutcome, EventEnvelope, QueueOp, QueueReply, QueuedPrompt, SessionActor, SessionActorConfig,
@@ -49,20 +50,35 @@ pub enum OpenRequestMode {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ForkSource {
+    workspace_id: String,
+    agent_session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenRequest {
+    /// For both native and summary forks, including copies into another worktree.
+    pub fork_source: Option<ForkSource>,
     pub workspace_id: String,
     pub mode: OpenRequestMode,
     /// Which provider to launch. On a resume the session's own record wins:
     /// its transcript was written by that provider.
     #[serde(default)]
     pub provider: Option<Provider>,
+    /// The account to pin this session to, independently of the provider's
+    /// active one. It is kept with the session: a later resume without one
+    /// runs on it again. Desktop only; the phone's requests have it removed
+    /// (`remote::dispatch`).
+    #[serde(default)]
+    pub account_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub local_access: LocalAccess,
-    pub resources: Option<thingmaker_supervisor::integrations::member_resources::ResourceSelection>,
+    pub resources: Option<ResourceSelection>,
     /// The team this session starts with. `None` keeps the one it had, or
     /// the user's default.
     #[serde(default)]
@@ -77,12 +93,13 @@ pub struct OpenRequest {
     pub fork_at: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct LocalSessionSetup {
     pub model: String,
     #[serde(default)]
     pub local_access: LocalAccess,
-    pub resources: Option<thingmaker_supervisor::integrations::member_resources::ResourceSelection>,
+    pub resources: Option<ResourceSelection>,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +107,8 @@ pub(super) struct LocalSessionSetup {
 pub struct OpenResponse {
     pub handle: SessionHandle,
     pub desktop_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_setup: Option<LocalSessionSetup>,
     pub snapshot: Snapshot,
 }
 
@@ -126,7 +145,11 @@ fn transcript_exists(state: &AppState, provider: Provider, root: &Path, session_
             let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
             thingmaker_supervisor::agents::codex::transcript_usage::find_rollout(&codex_home, session_id).is_some()
         }
-        Provider::Gemini => thingmaker_supervisor::agents::gemini::launch::conversation_path(&home, session_id).is_file(),
+        Provider::Gemini => {
+            use thingmaker_supervisor::agents::{accounts, gemini::launch::conversation_path};
+            conversation_path(&home, session_id).is_file() || state.accounts().iter().filter(|a| a.provider == Provider::Gemini)
+                .any(|a| conversation_path(&accounts::account_folder(&state.data_dir, a.provider, &a.id), session_id).is_file())
+        }
         Provider::Local => [LocalAccess::Sandbox, LocalAccess::User].iter().any(|access| thingmaker_supervisor::agents::local::conversation_exists(&access.home(&state.data_dir), root, session_id)),
     }
 }
@@ -135,12 +158,12 @@ fn transcript_exists(state: &AppState, provider: Provider, root: &Path, session_
 /// keeps a session's transcript under its folder, and copies one only from
 /// there, so the source's transcript is put beside this folder's sessions
 /// first. Codex keeps its threads in one place, and needs nothing.
-fn bring_transcript(state: &AppState, provider: Provider, record: &WorkspaceRecord, session_id: &str) -> bool {
+fn bring_transcript(state: &AppState, provider: Provider, record: &WorkspaceRecord, session_id: &str, source: Option<&SessionRecord>) -> bool {
     if provider != Provider::Claude {
         return false;
     }
     let Some(home) = state.home.clone() else { return false };
-    let Ok(Some(source)) = state.with_storage(|storage| storage.session_by_agent_id_anywhere(session_id)) else { return false };
+    let Some(source) = source else { return false };
     let Ok(Some(workspace)) = state.with_storage(|storage| storage.workspace_get(&source.workspace_id)) else { return false };
     let from = thingmaker_supervisor::agents::claude::transcript_usage::transcript_path(&home, Path::new(&workspace.canonical_root), session_id);
     let to = thingmaker_supervisor::agents::claude::transcript_usage::transcript_path(&home, Path::new(&record.canonical_root), session_id);
@@ -154,9 +177,8 @@ fn bring_transcript(state: &AppState, provider: Provider, record: &WorkspaceReco
     copied
 }
 
-/// A provider's launch for a session in `record`, used for the user's
-/// sessions and for workers alike: the program found, the workspace's trust
-/// as the permission stance, and the model and effort as given.
+/// [`build_launch_for_account`] on the provider's active account.
+#[cfg(test)]
 pub(crate) fn build_launch(
     state: &AppState,
     record: &WorkspaceRecord,
@@ -165,9 +187,56 @@ pub(crate) fn build_launch(
     effort: Option<String>,
     resume: Option<String>,
     reserved: SessionId,
+) -> CommandResult<(LaunchTarget, AgentLaunch)> {
+    let account_id = state.session_account_id(provider, None)?;
+    build_launch_for_account(state, record, provider, model, effort, resume, reserved, &account_id)
+}
+
+/// A provider's launch for a session in `record` on the account named, used
+/// for the user's sessions and for workers alike: the program found, the
+/// workspace's trust as the permission stance, and the model and effort as
+/// given. The account is the provider's active one, or the one a session
+/// (or a worker's leader) is pinned to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_launch_for_account(
+    state: &AppState,
+    record: &WorkspaceRecord,
+    provider: Provider,
+    model: Option<String>,
+    effort: Option<String>,
+    resume: Option<String>,
+    reserved: SessionId,
+    account_id: &str,
+) -> CommandResult<(LaunchTarget, AgentLaunch)> {
+    build_launch_with_access(state, record, provider, model, effort, resume, reserved, account_id, LocalAccess::Sandbox)
+}
+
+/// [`build_launch_for_account`] with the OS permissions a local agent runs
+/// with; other providers ignore them.
+#[allow(clippy::too_many_arguments)]
+fn build_launch_with_access(
+    state: &AppState,
+    record: &WorkspaceRecord,
+    provider: Provider,
+    model: Option<String>,
+    effort: Option<String>,
+    resume: Option<String>,
+    reserved: SessionId,
+    account_id: &str,
     local_access: LocalAccess,
 ) -> CommandResult<(LaunchTarget, AgentLaunch)> {
+    // Resolve the pinned account before provider discovery; invalid selection
+    // must never fall back to another provider account or its credentials.
+    let account_folder = state.try_account_folder(provider, Some(account_id))?;
     let root = Path::new(&record.canonical_root);
+    // A local launch finds what it runs for itself; an image model does not
+    // need Ollama at all.
+    if provider == Provider::Local {
+        if !model.as_deref().is_some_and(thingmaker_supervisor::agents::local::images::is_image_model) {
+            state.resolve_provider(provider)?;
+        }
+        return local_launch(state, root, record, model, effort, resume, reserved, local_access);
+    }
     let resolved = state.resolve_provider(provider)?;
     Ok(match provider {
         Provider::Claude => {
@@ -181,7 +250,7 @@ pub(crate) fn build_launch(
             options.permission_mode = permission_for(record);
             options.resume = resume;
             // The active account; its folder shares everything but the sign-in.
-            options.config_dir = state.account_folder(Provider::Claude, None);
+            options.config_dir = account_folder;
             (LaunchTarget::executable(resolved.program), AgentLaunch::Claude(options))
         }
         Provider::Codex => {
@@ -191,11 +260,15 @@ pub(crate) fn build_launch(
             options.effort = effort;
             options.permission_mode = permission_for(record);
             options.resume = resume;
-            options.codex_home = state.account_folder(Provider::Codex, None);
+            options.codex_home = account_folder;
             (LaunchTarget::executable(resolved.program), AgentLaunch::Codex(options))
         }
         Provider::Gemini => {
             let mut options = GeminiLaunchOptions::new(root, resolved.program.clone());
+            options.account_home = account_folder;
+            if let Some(folder) = options.account_home.as_deref() {
+                thingmaker_supervisor::agents::gemini::launch::require_isolated_token(folder).map_err(DesktopError::unsupported)?;
+            }
             options.reserved = reserved;
             options.model = model;
             options.effort = effort;
@@ -203,7 +276,7 @@ pub(crate) fn build_launch(
             options.resume = resume;
             (LaunchTarget::executable(resolved.program), AgentLaunch::Gemini(options))
         }
-        Provider::Local => local_launch(state, root, record, model, effort, resume, reserved, local_access)?,
+        Provider::Local => unreachable!("a local launch returns above"),
     })
 }
 
@@ -263,6 +336,20 @@ fn local_launch(
     let chosen = state.with_storage(|storage| storage.setting_get::<u64>(local::WINDOW_SETTING, &name)).ok().flatten();
     let window = local::window_for(&name, chosen);
     match kind {
+        LocalKind::Image => {
+            let image = local::images::model(&name).ok_or_else(|| DesktopError::not_ready(format!("{name} is not an image model ThingMaker knows")))?;
+            let images = local::images::ImageHome::new(&state.data_dir);
+            if images.engine_version().is_none() || !images.is_installed(image) {
+                return Err(DesktopError::not_ready(format!("{} is not set up on this computer. Get it in Providers, under Local Image Generation.", image.name)));
+            }
+            let exe = std::env::current_exe().map_err(|error| DesktopError::io(format!("could not find ThingMaker's own program: {error}")))?;
+            let mut options = ClaudeLaunchOptions::new(root, exe.clone(), vec![local::images::IMAGE_ARG.to_string()]);
+            options.reserved = reserved;
+            options.permission_mode = permission_for(record);
+            options.resume = resume;
+            options.local = Some(LocalTarget { kind, model: name.clone(), served: name, window: 0, home });
+            Ok((LaunchTarget::executable(exe), AgentLaunch::Claude(options)))
+        }
         LocalKind::Chat => {
             let exe = std::env::current_exe().map_err(|error| DesktopError::io(format!("could not find ThingMaker's own program: {error}")))?;
             let mut options = ClaudeLaunchOptions::new(root, exe.clone(), vec![local::chat_agent::CHAT_ARG.to_string()]);
@@ -289,6 +376,11 @@ fn local_launch(
         }
         LocalKind::Agent if local::agent_harness(&id) == Some(local::AgentHarness::Codex) => {
             let binary = state.resolve_provider(Provider::Codex)?.program;
+            let version = std::thread::spawn(|| local::ollama::Ollama::local().version()).join()
+                .map_err(|_| DesktopError::not_ready("Ollama version check stopped"))?.map_err(DesktopError::not_ready)?;
+            if !local::ollama::supports_responses(&version) {
+                return Err(DesktopError::not_ready("Local Codex requires Ollama 0.13.3 or newer"));
+            }
             let served = local::prepare_agent_model(&name, window).map_err(DesktopError::not_ready)?;
             let codex_home = home.join("codex");
             std::fs::create_dir_all(&codex_home).map_err(|error| DesktopError::io(error.to_string()))?;
@@ -297,6 +389,7 @@ fn local_launch(
             let mut options = CodexLaunchOptions::new(root, binary);
             options.local = true;
             options.local_access = access;
+            options.resources = Some(Default::default());
             options.codex_home = Some(codex_home);
             options.reserved = reserved;
             options.resume = resume;
@@ -347,6 +440,76 @@ pub(crate) fn launch_environment(state: &AppState) -> EnvironmentProfile {
     environment
 }
 
+fn source_record(storage: &Storage, workspace: &str, mode: &OpenRequestMode, source: Option<&ForkSource>) -> CommandResult<Option<SessionRecord>> {
+    if let Some(source) = source {
+        let valid = match mode {
+            OpenRequestMode::New => true,
+            OpenRequestMode::Fork { session_id } => session_id == &source.agent_session_id,
+            OpenRequestMode::Resume { .. } => false,
+        };
+        if !valid { return Err(DesktopError::conflict("Fork source does not match the session being copied")); }
+        let row = storage.session_by_agent_id(&source.workspace_id, &source.agent_session_id).map_err(storage_error)?
+            .ok_or_else(|| DesktopError::not_ready("The source session could not be found"))?;
+        return Ok(Some(row));
+    }
+    match mode {
+        OpenRequestMode::Resume { session_id } => storage.session_by_agent_id(workspace, session_id).map_err(storage_error),
+        OpenRequestMode::Fork { session_id } => match storage.session_by_agent_id(workspace, session_id).map_err(storage_error)? {
+            Some(row) => Ok(Some(row)),
+            None => storage.session_by_agent_id_anywhere(session_id).map_err(storage_error),
+        },
+        OpenRequestMode::New => Ok(None),
+    }
+}
+
+/// The account a session about to open is pinned to, if any.
+///
+/// One asked for is checked and refused when it is not an account of this
+/// provider: nothing falls back to another identity. Asking for the active
+/// account is not a pin: the session goes on following it, which is what
+/// moving a session to the account just made active means. One kept from
+/// before (`recorded` is the session being reopened, or the one being
+/// copied) is used while the account still exists; once it has been removed
+/// the session follows the active account again, since its history is shared.
+fn pinned_account(state: &AppState, provider: Provider, requested: Option<&str>, recorded: Option<&SessionRecord>) -> CommandResult<Option<String>> {
+    if let Some(requested) = requested {
+        let account = state.session_account_id(provider, Some(requested))?;
+        return Ok(Some(account).filter(|account| *account != state.active_account(provider)));
+    }
+    let Some(row) = recorded else { return Ok(None) };
+    let kept = state.with_storage(|s| s.setting_get::<String>(SESSION_ACCOUNT, &row.id)).map_err(storage_error)?;
+    Ok(kept.and_then(|account| state.session_account_id(provider, Some(&account)).ok()))
+}
+
+/// Keeps what [`pinned_account`] decided with the session's row, and with
+/// its live attachment for its workers to follow. The pin is the session's,
+/// not the attachment's: it has to be there when the session is reopened,
+/// after a restart too. A session that is not pinned (any more) has none.
+fn keep_pin(state: &AppState, row_id: &str, handle: &str, provider: Provider, pinned: Option<&str>) -> CommandResult<()> {
+    match pinned {
+        Some(account) => {
+            state.with_storage(|s| s.setting_set(SESSION_ACCOUNT, row_id, &account)).map_err(storage_error)?;
+            state.set_pinned_account(handle, provider, account);
+        }
+        None => state.with_storage(|s| s.setting_delete(SESSION_ACCOUNT, row_id)).map_err(storage_error)?,
+    }
+    Ok(())
+}
+
+fn restore_setup(storage: &Storage, recorded: Option<&SessionRecord>, model: Option<String>, requested: Option<ResourceSelection>) -> CommandResult<(Option<String>, Option<ResourceSelection>)> {
+    let Some(row) = recorded else { return Ok((model, requested)); };
+    if row.provider == Provider::Local && let Some(saved) = storage.setting_get::<LocalSessionSetup>("localSessionSetup", &row.id).map_err(storage_error)? {
+        return Ok((Some(saved.model), saved.resources));
+    }
+    // No saved policy (a session from before policies were kept, or a row
+    // made by pin, rename or archive) means what it always meant: inherit
+    // the user's and the project's skills and MCP servers. Treating it as an
+    // empty selection would strip every older session on its next resume,
+    // and save that for good.
+    let selection = storage.session_resources(&row.id).map_err(storage_error)?.unwrap_or(requested);
+    Ok((model, selection))
+}
+
 #[tauri::command]
 pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> CommandResult<OpenResponse> {
     open_session(request, state.inner()).await
@@ -361,19 +524,21 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
     // By the handle, and by the agent's own id: a worker opened by a
     // delegation is addressed by a reserved handle, and resuming its id would
     // start a second process on a session the first one is still writing.
-    let running_elsewhere = matches!(&request.mode, OpenRequestMode::Resume { session_id } if state.actor_ids().iter().any(|id| state.agent_session_id(id) == *session_id));
+    let running_elsewhere = matches!(&request.mode, OpenRequestMode::Resume { session_id } if state.conversation_attached(session_id));
     if state.actor(session_id.as_str()).is_some() || running_elsewhere {
         return Err(DesktopError::conflict(
             "This session is already attached in this application. Use the existing attachment instead of starting a second agent process.",
         ));
     }
-    let recorded = match &request.mode {
-        OpenRequestMode::Resume { session_id } | OpenRequestMode::Fork { session_id } => state
-            .with_storage(|storage| storage.session_by_agent_id(&record.id, session_id))
-            .map_err(storage_error)?,
-        OpenRequestMode::New => None,
-    };
+    let recorded = state.with_storage(|s| source_record(s, &record.id, &request.mode, request.fork_source.as_ref()))?;
     let provider = recorded.as_ref().map(|row| row.provider).or(request.provider).unwrap_or_default();
+    // The account asked for, else the one this session (or the one it is
+    // copied from) was pinned to, else the provider's active account.
+    let pinned = pinned_account(&state, provider, request.account_id.as_deref(), recorded.as_ref())?;
+    let account_id = match &pinned {
+        Some(account) => account.clone(),
+        None => state.session_account_id(provider, None)?,
+    };
     // A session that never got a prompt has no transcript, so its provider
     // has nothing to resume and would answer "resource not found". Its row
     // is a tombstone: hidden, and said so plainly.
@@ -389,8 +554,8 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
         )));
     }
     if let OpenRequestMode::Fork { session_id } = &request.mode
-        && !transcript_exists(state, provider, Path::new(&record.canonical_root), session_id)
-        && !bring_transcript(state, provider, &record, session_id)
+        && !transcript_exists(&state, provider, Path::new(&record.canonical_root), session_id)
+        && !bring_transcript(&state, provider, &record, session_id, recorded.as_ref())
     {
         return Err(DesktopError::not_ready("This session has no conversation to copy yet. Send it a message first."));
     }
@@ -420,19 +585,30 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
         OpenRequestMode::Resume { session_id } => Some(session_id.clone()),
         OpenRequestMode::New | OpenRequestMode::Fork { .. } => None,
     };
-    let saved = if provider == Provider::Local {
-        recorded.as_ref().map(|row| state.with_storage(|s| s.setting_get::<LocalSessionSetup>("localSessionSetup", &row.id))).transpose().map_err(storage_error)?.flatten()
-    } else { None };
-    let (model, selection, local_access) = match saved {
-        Some(saved) => (Some(saved.model), saved.resources, saved.local_access),
-        None => (model, request.resources.clone(), if matches!(request.mode, OpenRequestMode::New) { request.local_access } else { LocalAccess::Sandbox }),
+    let (model, selection) = state.with_storage(|s| restore_setup(s, recorded.as_ref(), model, request.resources.clone()))?;
+    // A local session keeps the permissions it was started with; a new one
+    // takes what was asked for, and anything older stays sandboxed.
+    let saved_access = match recorded.as_ref().filter(|row| row.provider == Provider::Local) {
+        Some(row) => state.with_storage(|s| s.setting_get::<LocalSessionSetup>("localSessionSetup", &row.id)).map_err(storage_error)?.map(|saved| saved.local_access),
+        None => None,
     };
-    let resolved = super::member_resources::resolve_for(state, Path::new(&record.canonical_root), provider, model.as_deref(), selection.as_ref(), local_access)?;
+    let local_access = saved_access.unwrap_or(if matches!(request.mode, OpenRequestMode::New) { request.local_access } else { LocalAccess::Sandbox });
+    let resolved = super::member_resources::resolve_for(&state, Path::new(&record.canonical_root), provider, model.as_deref(), selection.as_ref(), local_access)?;
     let opened_model = model.clone();
-    let (target, mut launch) = build_launch(state, &record, provider, model, effort, resume, session_id.clone(), local_access)?;
+    let (target, mut launch) = build_launch_with_access(&state, &record, provider, model, effort, resume, session_id.clone(), &account_id, local_access)?;
+    // A newly initialized CLI may already have a private history when the main
+    // account creates its own. Resume with the chosen account only if it can read this conversation.
+    if let AgentLaunch::Gemini(options) = &launch
+        && let OpenRequestMode::Resume { session_id } | OpenRequestMode::Fork { session_id } = &request.mode
+        && let Some(home) = options.account_home.as_ref().or(state.home.as_ref())
+        && !thingmaker_supervisor::agents::gemini::launch::conversation_path(home, session_id).is_file()
+    {
+        return Err(DesktopError::not_ready("This Gemini conversation is stored under another account. Select the account that started it and reopen it."));
+    }
     let generation = 1;
     let program = program_of(&target, &launch);
     let mut config = SessionActorConfig::new(target, launch.clone());
+    config.account_id = Some(account_id);
     config.environment = launch_environment(&state).with_program_dir(&program);
     config.attachment_generation = generation;
     if let OpenRequestMode::Fork { session_id } = &request.mode {
@@ -444,12 +620,14 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
     // Every session the user opens leads a team, even an empty one: workers
     // can be added while it runs.
     // A fork starts with its main session's team: it has the same tools.
-    let row_before = match &request.mode {
-        OpenRequestMode::Resume { session_id } | OpenRequestMode::Fork { session_id } => state.with_storage(|s| s.session_by_agent_id(&record.id, session_id)).ok().flatten().map(|row| row.id),
-        OpenRequestMode::New => None,
-    };
-    let combo = super::delegation::starting_combo(state, request.combo.clone(), row_before.as_deref());
-    super::delegation::prepare_orchestrator(state, session_id.as_str(), PathBuf::from(&record.canonical_root), &combo, &mut launch, &mut config);
+    let row_before = recorded.as_ref().map(|row| row.id.as_str());
+    let combo = super::delegation::starting_combo(&state, request.combo.clone(), row_before);
+    // A Gemini conversation keeps the transport it began on: only one that
+    // started with a team to lead runs on native `agy acp`.
+    let resumed_row = row_before.filter(|_| matches!(request.mode, OpenRequestMode::Resume { .. }));
+    let gemini_native = provider == Provider::Gemini && super::delegation::gemini_native(&state, resumed_row, &combo);
+    super::delegation::prepare_orchestrator(&state, session_id.as_str(), PathBuf::from(&record.canonical_root), &combo, &mut launch, &mut config, gemini_native);
+    let builtin_images = resolved.as_ref().is_some_and(|resources| resources.builtin_images);
     if let Some(resources) = resolved {
         config.builtin_web = resources.builtin_web;
         match thingmaker_supervisor::integrations::member_resources::apply_to_launch(resources, &mut launch) {
@@ -467,7 +645,8 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
         super::delegation::release(state, session_id.as_str()).await;
         return Err(error);
     }
-    let web = super::web::prepare(state, &mut config).await;
+    let web = super::web::prepare(&state, &mut config).await;
+    super::local_images::prepare(&state, &mut config, builtin_images);
 
     let actor = match SessionActor::open(config).await {
         Ok(actor) => actor,
@@ -490,18 +669,23 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
         _ => SessionOrigin::Desktop,
     };
     let desktop_session = state
-        .with_storage(|storage| storage.session_upsert(&record.id, &recorded_id, origin, provider))
+        .with_storage(|storage| storage.session_upsert_with_resources(&record.id, &recorded_id, origin, provider, selection.as_ref()))
         .map_err(storage_error)?;
-    if provider == Provider::Local && let Some(model) = opened_model.as_ref() {
-        let setup = LocalSessionSetup { model: model.clone(), resources: selection, local_access: config_access };
-        state.with_storage(|s| s.setting_set("localSessionSetup", &desktop_session.id, &setup)).map_err(storage_error)?;
+    let local_setup = opened_model.as_ref().filter(|_| provider == Provider::Local)
+        .map(|model| LocalSessionSetup { model: model.clone(), resources: selection, local_access: config_access });
+    if let Some(setup) = &local_setup {
+        state.with_storage(|s| s.setting_set("localSessionSetup", &desktop_session.id, setup)).map_err(storage_error)?;
     }
+    if gemini_native {
+        state.with_storage(|s| s.setting_set(super::delegation::GEMINI_NATIVE_KEY, &desktop_session.id, &true)).map_err(storage_error)?;
+    }
+    keep_pin(&state, &desktop_session.id, &handle.id, provider, pinned.as_deref())?;
     // A fork is listed under the session it was copied from.
     if request.side_of.is_none()
         && matches!(request.mode, OpenRequestMode::Fork { .. })
-        && let Some(source) = &row_before
+        && let Some(source) = recorded.as_ref().filter(|source| source.workspace_id == record.id)
     {
-        let _ = state.with_storage(|storage| storage.session_set_parent(&desktop_session.id, Some(source)));
+        let _ = state.with_storage(|storage| storage.session_set_parent(&desktop_session.id, Some(&source.id)));
     }
     // A side session hangs off its main session's row, which is how the
     // interface finds it again, and acts on that session's goal.
@@ -553,6 +737,7 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
     Ok(OpenResponse {
         handle,
         desktop_session_id: desktop_session.id,
+        local_setup,
         snapshot,
     })
 }
@@ -628,6 +813,7 @@ pub async fn session_submit(request: SubmitRequest, state: State<'_, AppState>) 
         return Err(DesktopError::io("invalid request id"));
     }
     let actor = actor_for(&state, &request.handle)?;
+    super::delegation::note_person(&state, &request.handle.id);
     let root = state
         .actor_entries()
         .into_iter()
@@ -724,6 +910,9 @@ async fn prompt_blocks(
         blocks.push(json!({ "type": "text", "text": text }));
     }
     if !attachment_ids.is_empty() {
+        if attachment_ids.len() > thingmaker_supervisor::attachments::MAX_ATTACHMENTS {
+            return Err(DesktopError::limit_exceeded("at most 8 attachments per prompt"));
+        }
         let capabilities = actor.snapshot().await?.capabilities;
         let (prompt_image, prompt_audio) = capabilities
             .as_ref()
@@ -731,14 +920,16 @@ async fn prompt_blocks(
             .unwrap_or((false, false));
         let store = thingmaker_supervisor::attachments::AttachmentStore::new(&state.data_dir);
         let mut snapshots = Vec::new();
-        let mut media = Vec::new();
+        let mut contents = Vec::new();
         for id in attachment_ids {
             let (snapshot, bytes) = store.load(id)?;
-            media.push(thingmaker_supervisor::attachments::media_block(&snapshot, &bytes, prompt_image, prompt_audio)?);
+            contents.push(bytes);
             snapshots.push(snapshot);
         }
         thingmaker_supervisor::attachments::check_envelope(&snapshots)?;
-        blocks.extend(media);
+        for (snapshot, bytes) in snapshots.iter().zip(&contents) {
+            blocks.push(thingmaker_supervisor::attachments::media_block(snapshot, bytes, prompt_image, prompt_audio)?);
+        }
     }
     Ok(blocks)
 }
@@ -777,6 +968,7 @@ pub async fn session_enqueue(request: EnqueueRequest, state: State<'_, AppState>
         return Err(DesktopError::io("the queued prompt's composer state is too large"));
     }
     let actor = actor_for(&state, &request.handle)?;
+    super::delegation::note_person(&state, &request.handle.id);
     let root = state
         .actor_entries()
         .into_iter()
@@ -819,6 +1011,7 @@ pub async fn session_steer(request: SteerRequest, state: State<'_, AppState>) ->
         return Err(DesktopError::io("steer text is empty"));
     }
     let actor = actor_for(&state, &request.handle)?;
+    super::delegation::note_person(&state, &request.handle.id);
     actor.steer_text(&request.text).await
 }
 
@@ -1020,6 +1213,8 @@ fn load_session_records(state: &AppState, workspace_id: &str) -> CommandResult<V
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSessionEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_setup: Option<LocalSessionSetup>,
     pub handle: SessionHandle,
     pub workspace_id: Option<String>,
     pub root: String,
@@ -1045,7 +1240,12 @@ pub fn session_list_open(state: State<'_, AppState>) -> Vec<OpenSessionEntry> {
                 .flatten()
                 .map(|w| w.id);
             let side_of = state.engine.get().and_then(|engine| engine.side_main(&id));
-            Some(OpenSessionEntry { handle: actor.handle().clone(), workspace_id, root: root.to_string_lossy().into_owned(), agent_session_id: state.agent_session_id(&id), side_of })
+            let agent_session_id = state.agent_session_id(&id);
+            let local_setup = workspace_id.as_deref().and_then(|workspace| state.with_storage(|s| {
+                let Some(record) = s.session_by_agent_id(workspace, &agent_session_id)? else { return Ok(None) };
+                if record.provider == Provider::Local { s.setting_get("localSessionSetup", &record.id) } else { Ok(None) }
+            }).ok().flatten());
+            Some(OpenSessionEntry { handle: actor.handle().clone(), workspace_id, root: root.to_string_lossy().into_owned(), agent_session_id, side_of, local_setup })
         })
         .collect()
 }
@@ -1225,6 +1425,274 @@ mod recovery_tests {
         let request: OpenRequest = serde_json::from_value(json!({"workspaceId":"w","mode":{"mode":"new"},"provider":"local","model":"@agent/gemma4:12b"})).unwrap();
         assert_eq!(previous_setup.local_access, LocalAccess::Sandbox);
         assert_eq!(request.local_access, LocalAccess::Sandbox);
+    }
+
+    #[test]
+    fn explicit_session_account_routes_profile_without_changing_active_account() {
+        use thingmaker_supervisor::{agents::accounts, storage::settings::GLOBAL_SCOPE};
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AppState::initialize(&temp.path().join("data"), None).unwrap();
+        state.home = Some(temp.path().join("home"));
+        let accounts = ["work", "personal"].map(|id| accounts::Account { id: id.into(), provider: Provider::Gemini, label: id.into() });
+        state.with_storage(|s| s.setting_set(accounts::ACCOUNTS_SETTING, GLOBAL_SCOPE, &accounts)).unwrap();
+        state.with_storage(|s| s.setting_set(accounts::ACTIVE_ACCOUNT_SETTING, "gemini", &"personal")).unwrap();
+        // Build only: the fake executable and private tokens are never used.
+        let location = crate::state::ProviderLocation { program: temp.path().join("unused-agy"), script: None };
+        state.with_storage(|s| s.setting_set(crate::state::PROVIDER_LOCATION_KEY, "provider:gemini", &location)).unwrap();
+        for id in ["work", "personal"] {
+            let home = state.try_account_folder(Provider::Gemini, Some(id)).unwrap().unwrap();
+            std::fs::write(thingmaker_supervisor::agents::gemini::launch::token_path(&home), "test-only-token").unwrap();
+        }
+        let record = state.with_storage(|s| s.workspace_upsert("/project", "/project", "project")).unwrap();
+        let (_, launch) = build_launch_for_account(&state, &record, Provider::Gemini, None, None, None, SessionId::reserve(), "work").unwrap();
+        let AgentLaunch::Gemini(options) = launch else { panic!("wrong provider") };
+        assert_eq!(options.account_home, Some(accounts::account_folder(&state.data_dir, Provider::Gemini, "work")));
+        assert_eq!(state.active_account(Provider::Gemini), "personal");
+
+        let pinned = state.session_account_id(Provider::Gemini, None).unwrap();
+        state.with_storage(|s| s.setting_set(accounts::ACTIVE_ACCOUNT_SETTING, "gemini", &"default")).unwrap();
+        let (_, launch) = build_launch_for_account(&state, &record, Provider::Gemini, None, None, None, SessionId::reserve(), &pinned).unwrap();
+        let AgentLaunch::Gemini(options) = launch else { panic!("wrong provider") };
+        assert_eq!(options.account_home, Some(accounts::account_folder(&state.data_dir, Provider::Gemini, "personal")));
+        assert_eq!(state.active_account(Provider::Gemini), "default");
+        let (_, launch) = build_launch(&state, &record, Provider::Gemini, None, None, None, SessionId::reserve()).unwrap();
+        let AgentLaunch::Gemini(options) = launch else { panic!("wrong provider") };
+        assert!(options.account_home.is_none());
+    }
+
+    #[test]
+    fn a_pinned_account_is_kept_with_the_session_and_used_again_after_a_restart() {
+        use thingmaker_supervisor::{agents::accounts, storage::settings::GLOBAL_SCOPE};
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let open = || {
+            let mut state = AppState::initialize(&data, None).unwrap();
+            state.home = Some(temp.path().join("home"));
+            state
+        };
+        let state = open();
+        let list = ["work", "spare"].map(|id| accounts::Account { id: id.into(), provider: Provider::Codex, label: id.into() });
+        state.with_storage(|s| s.setting_set(accounts::ACCOUNTS_SETTING, GLOBAL_SCOPE, &list)).unwrap();
+        let location = crate::state::ProviderLocation { program: temp.path().join("unused-codex"), script: None };
+        state.with_storage(|s| s.setting_set(crate::state::PROVIDER_LOCATION_KEY, "provider:codex", &location)).unwrap();
+        let record = state.with_storage(|s| s.workspace_upsert("/project", "/project", "project")).unwrap();
+        let row = state.with_storage(|s| s.session_upsert(&record.id, "thread", SessionOrigin::Desktop, Provider::Codex)).unwrap();
+        let other = state.with_storage(|s| s.session_upsert(&record.id, "unpinned", SessionOrigin::Desktop, Provider::Codex)).unwrap();
+
+        // Opened on an account the person chose, while "default" stays active.
+        let pinned = pinned_account(&state, Provider::Codex, Some("work"), None).unwrap();
+        assert_eq!(pinned.as_deref(), Some("work"));
+        keep_pin(&state, &row.id, "handle", Provider::Codex, pinned.as_deref()).unwrap();
+        assert_eq!(state.pinned_account("handle"), Some((Provider::Codex, "work".into())));
+        assert_eq!(state.active_account(Provider::Codex), "default");
+        state.remove_actor("handle");
+        assert!(state.pinned_account("handle").is_none());
+        drop(state);
+
+        // The application restarts; the session is reopened with no account named.
+        let state = open();
+        let pinned = pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap();
+        assert_eq!(pinned.as_deref(), Some("work"));
+        let (_, launch) = build_launch_for_account(&state, &record, Provider::Codex, None, None, Some("thread".into()), SessionId::reserve(), pinned.as_deref().unwrap()).unwrap();
+        let AgentLaunch::Codex(options) = launch else { panic!("wrong provider") };
+        assert_eq!(options.codex_home, Some(accounts::account_folder(&state.data_dir, Provider::Codex, "work")));
+        // A session nobody pinned follows the active account, as before.
+        assert!(pinned_account(&state, Provider::Codex, None, Some(&other)).unwrap().is_none());
+        // Moving it to another account by hand pins it there instead.
+        let moved = pinned_account(&state, Provider::Codex, Some("spare"), Some(&row)).unwrap();
+        keep_pin(&state, &row.id, "handle", Provider::Codex, moved.as_deref()).unwrap();
+        assert_eq!(pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap().as_deref(), Some("spare"));
+        // Moving it to the active account is no pin at all: it follows that one again.
+        let followed = pinned_account(&state, Provider::Codex, Some("default"), Some(&row)).unwrap();
+        assert!(followed.is_none());
+        keep_pin(&state, &row.id, "handle", Provider::Codex, followed.as_deref()).unwrap();
+        assert!(pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap().is_none());
+        keep_pin(&state, &row.id, "handle", Provider::Codex, Some("spare")).unwrap();
+        // An account named but not this provider's is refused, not replaced.
+        assert!(pinned_account(&state, Provider::Codex, Some("missing"), Some(&row)).is_err());
+
+        // Once the pinned account is removed the session follows the active
+        // one again, and the stale pin is forgotten on that opening.
+        state.with_storage(|s| s.setting_set(accounts::ACCOUNTS_SETTING, GLOBAL_SCOPE, &list[..1].to_vec())).unwrap();
+        let pinned = pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap();
+        assert!(pinned.is_none());
+        keep_pin(&state, &row.id, "handle", Provider::Codex, pinned.as_deref()).unwrap();
+        assert!(state.with_storage(|s| s.setting_get::<String>(SESSION_ACCOUNT, &row.id)).unwrap().is_none());
+    }
+
+    #[test]
+    fn explicit_session_account_rejects_invalid_removed_and_wrong_provider_ids() {
+        use thingmaker_supervisor::{agents::accounts, storage::settings::GLOBAL_SCOPE};
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(temp.path(), None).unwrap();
+        let account = accounts::Account { id: "codex-only".into(), provider: Provider::Codex, label: "Codex".into() };
+        state.with_storage(|s| s.setting_set(accounts::ACCOUNTS_SETTING, GLOBAL_SCOPE, &[account])).unwrap();
+        let record = state.with_storage(|s| s.workspace_upsert("/project", "/project", "project")).unwrap();
+        for id in ["", "../default", "removed", "codex-only"] {
+            assert!(build_launch_for_account(&state, &record, Provider::Gemini, None, None, None, SessionId::reserve(), id).is_err());
+            assert_eq!(state.active_account(Provider::Gemini), "default");
+        }
+        assert!(state.try_account_folder(Provider::Local, Some("codex-only")).is_err());
+        let request: OpenRequest = serde_json::from_value(json!({"workspaceId":"w", "mode":{"mode":"new"}, "accountId":"codex-only"})).unwrap();
+        assert_eq!(request.account_id.as_deref(), Some("codex-only"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Mac, Codex CLI and an installed tool-capable THINGMAKER_LOCAL_TEST_MODEL"]
+    async fn local_codex_executes_a_shell_command_under_the_macos_sandbox() {
+        use thingmaker_supervisor::{acp::SessionUpdate, supervisor::{SessionEvent, TurnEffect}};
+        assert!(cfg!(target_os = "macos"), "run this check on macOS");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let marker = uuid::Uuid::new_v4().to_string();
+        std::fs::write(workspace.join("probe.txt"), &marker).unwrap();
+        let state = AppState::initialize(&root.join("data"), None).unwrap();
+        let path = workspace.to_str().unwrap();
+        let record = state.with_storage(|s| {
+            let row = s.workspace_upsert(path, path, "probe")?;
+            s.workspace_set_trust(&row.id, TrustState::TrustedLocal, None)
+        }).unwrap();
+        let model = std::env::var("THINGMAKER_LOCAL_TEST_MODEL").expect("name of an installed Ollama model");
+        let (target, launch) = build_launch(&state, &record, Provider::Local, Some(format!("@agent/@codex/{model}")), None, None, SessionId::reserve()).unwrap();
+        let program = program_of(&target, &launch);
+        let mut config = SessionActorConfig::new(target, launch);
+        config.environment = launch_environment(&state).with_program_dir(&program);
+        let actor = SessionActor::open(config).await.unwrap();
+        let mut events = actor.subscribe();
+        actor.submit_text("shell-probe", "Run /bin/cat probe.txt using the shell tool and report its output.").await.unwrap();
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            while let Some(event) = events.recv().await {
+                match &event.payload {
+                    SessionEvent::Update(SessionUpdate::ToolCall(patch) | SessionUpdate::ToolCallUpdate(patch)) => {
+                        if patch.raw_output.as_ref().is_some_and(|out| out["exitCode"] == 0 && out["output"].as_str().is_some_and(|s| s.contains(&marker))) {
+                            return true;
+                        }
+                    }
+                    SessionEvent::Turn(TurnEffect::Settled { .. }) => break,
+                    _ => {}
+                }
+            }
+            false
+        }).await;
+        actor.stop().await.unwrap();
+        assert_eq!(observed.ok(), Some(true), "Codex did not return the fixture from a successful command");
+    }
+
+    #[test]
+    fn resume_and_forks_restore_the_saved_local_harness_and_resources_from_the_source() {
+        let db = Storage::open_in_memory().unwrap();
+        let source = db.workspace_upsert("source", "source", "source").unwrap();
+        let dest = db.workspace_upsert("destination", "destination", "destination").unwrap();
+        let row = db.session_upsert(&source.id, "thread", SessionOrigin::Desktop, Provider::Local).unwrap();
+        let selection = ResourceSelection { skills: vec!["skill:user:art".into()], mcps: vec![], ..Default::default() };
+        let setup = LocalSessionSetup { model: "@agent/@codex/gemma".into(), local_access: LocalAccess::User, resources: Some(selection.clone()) };
+        db.setting_set("localSessionSetup", &row.id, &setup).unwrap();
+        db.session_upsert(&dest.id, "thread", SessionOrigin::Desktop, Provider::Local).unwrap();
+        let origin = ForkSource {workspace_id: source.id.clone(), agent_session_id: "thread".into()};
+        for (workspace, mode, reference) in [
+            (&source.id, OpenRequestMode::Resume {session_id: "thread".into()}, None),
+            (&dest.id, OpenRequestMode::Fork {session_id: "thread".into()}, Some(&origin)),
+            (&dest.id, OpenRequestMode::New, Some(&origin)),
+        ] {
+            let row = source_record(&db, workspace, &mode, reference).unwrap().unwrap();
+            let actual = restore_setup(&db, Some(&row), Some("ollama-served-gemma".into()), None).unwrap();
+            assert_eq!(actual, (Some(setup.model.clone()), Some(selection.clone())));
+        }
+    }
+
+    #[test]
+    fn cloud_policies_survive_reopen_and_native_or_summary_forks_into_another_workspace() {
+        use thingmaker_supervisor::integrations::member_resources::ResourceSelection;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let db = Storage::open(&path).unwrap();
+        let source = db.workspace_upsert("source", "source", "a").unwrap().id;
+        let dest = db.workspace_upsert("dest", "dest", "b").unwrap().id;
+        let selected = ResourceSelection { skills: vec!["skill:exact".into()], mcps: vec![], ..Default::default() };
+        let empty = ResourceSelection::default();
+        for (id, provider, policy) in [("lead", Provider::Claude, &empty), ("worker", Provider::Codex, &selected)] {
+            db.session_upsert_with_resources(&source, id, SessionOrigin::Desktop, provider, Some(policy)).unwrap();
+            // Identical transcript IDs in another workspace must not select that workspace's policy.
+            db.session_upsert(&dest, id, SessionOrigin::Desktop, provider).unwrap();
+        }
+        drop(db);
+        let db = Storage::open(&path).unwrap();
+        for (id, expected) in [("lead", empty), ("worker", selected)] {
+            let origin = ForkSource { workspace_id: source.clone(), agent_session_id: id.into() };
+            for (workspace, mode, reference) in [
+                (&source, OpenRequestMode::Resume { session_id: id.into() }, None),
+                (&dest, OpenRequestMode::Fork { session_id: id.into() }, Some(&origin)),
+                (&dest, OpenRequestMode::New, Some(&origin)),
+            ] {
+                let row = source_record(&db, workspace, &mode, reference).unwrap().unwrap();
+                let (model, policy) = restore_setup(&db, Some(&row), Some("requested model".into()), Some(ResourceSelection::default())).unwrap();
+                assert_eq!(model.as_deref(), Some("requested model"));
+                assert_eq!(policy.as_ref(), Some(&expected));
+            }
+            let old = db.session_by_agent_id(&dest, id).unwrap().unwrap();
+            // An older row with no saved policy inherits, as before.
+            assert_eq!(restore_setup(&db, Some(&old), None, None).unwrap().1, None);
+            // Legacy Big Thing resumes can provide their saved team policy.
+            assert_eq!(restore_setup(&db, Some(&old), None, Some(expected.clone())).unwrap().1, Some(expected.clone()));
+            let inherited = db.session_upsert_with_resources(&dest, id, SessionOrigin::Desktop, old.provider, None).unwrap();
+            assert_eq!(restore_setup(&db, Some(&inherited), None, Some(expected)).unwrap().1, None);
+        }
+    }
+
+    #[test]
+    fn recovery_finds_the_first_gemini_conversation_in_its_private_profile() {
+        use thingmaker_supervisor::agents::{accounts, gemini::launch::conversation_path};
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AppState::initialize(&temp.path().join("data"), None).unwrap();
+        let home = temp.path().join("home");
+        state.home = Some(home.clone());
+        let account = accounts::Account { id: "work".into(), provider: Provider::Gemini, label: "Work".into() };
+        state.with_storage(|s| s.setting_set(accounts::ACCOUNTS_SETTING, thingmaker_supervisor::storage::settings::GLOBAL_SCOPE, &[account])).unwrap();
+        state.with_storage(|s| s.setting_set(accounts::ACTIVE_ACCOUNT_SETTING, "gemini", &"work")).unwrap();
+        let profile = state.try_account_folder(Provider::Gemini, None).unwrap().unwrap();
+        let db = conversation_path(&profile, "first");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, "first").unwrap();
+        let workspace = state.with_storage(|s| s.workspace_upsert("/project", "/project", "project")).unwrap();
+        let row = state.with_storage(|s| s.session_upsert(&workspace.id, "first", SessionOrigin::Desktop, Provider::Gemini)).unwrap();
+        state.with_storage(|s| s.session_set_archive(&row.id, ArchiveState::Unavailable)).unwrap();
+        assert_eq!(load_session_records(&state, &workspace.id).unwrap()[0].archive_state, ArchiveState::Active);
+        assert!(!conversation_path(&home, "first").exists());
+        assert!(transcript_exists(&state, Provider::Gemini, Path::new("/project"), "first"));
+        // An independent history in the main account must not hide or overwrite the private one.
+        let main = conversation_path(&home, "other");
+        std::fs::create_dir_all(main.parent().unwrap()).unwrap();
+        std::fs::write(main, "other").unwrap();
+        assert!(conversation_path(&state.try_account_folder(Provider::Gemini, None).unwrap().unwrap(), "first").is_file());
+    }
+
+    #[tokio::test]
+    async fn restoring_an_empty_cloud_selection_keeps_web_out_of_both_harnesses() {
+        use thingmaker_supervisor::integrations::member_resources as resources;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(dir.path(), None).unwrap();
+        let catalog = resources::catalog(dir.path(), &dir.path().join(".claude"), None).unwrap();
+        let workspace = state.with_storage(|s| s.workspace_upsert("/w", "/w", "w")).unwrap();
+        for mut launch in [
+            AgentLaunch::Claude(ClaudeLaunchOptions::new(dir.path(), "node", vec![])),
+            AgentLaunch::Codex(CodexLaunchOptions::new(dir.path(), "codex")),
+        ] {
+            let provider = launch.provider();
+            let row = state.with_storage(|s| s.session_upsert_with_resources(
+                &workspace.id, provider.as_str(), SessionOrigin::Desktop, provider, Some(&ResourceSelection::default()),
+            )).unwrap();
+            let (_, policy) = state.with_storage(|s| restore_setup(s, Some(&row), None, None)).unwrap();
+            let resolved = resources::resolve(&catalog, &policy.unwrap(), &Default::default()).unwrap();
+            let builtin_web = resolved.builtin_web;
+            resources::apply_to_launch(resolved, &mut launch).unwrap();
+            let mut config = SessionActorConfig::new(LaunchTarget::executable("test"), launch);
+            config.builtin_web = builtin_web;
+            assert!(super::super::web::prepare(&state, &mut config).await.is_none());
+            assert!(!config.builtin_web);
+            assert!(config.mcp_servers.is_empty());
+        }
     }
 
     #[test]

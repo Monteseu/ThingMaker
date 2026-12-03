@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/thingmaker-voice",
   "crates/thingmaker-supervisor",
   "crates/thingmaker-appcontainer",
   "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "2.4.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"

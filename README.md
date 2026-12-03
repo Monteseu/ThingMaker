@@ -54,7 +54,8 @@ with your own sign-in, and never reads, stores or passes on a token.
 | 📊 **Live usage** | Five-hour and weekly windows for Claude and Codex in the sidebar, read from each provider's own program at no cost. |
 | ⚖️ **Ultra-Review** | A panel of models from different providers reviews one pull request (or your branch) on its own, then cross-examines each other's findings with evidence: confirm, refine or challenge, then rebut. A Chair writes the verdict, splits go to you, and the result posts to the PR. Reviewers know each other only by letter. See [Ultra-Review](docs/ultra-review.md). |
 | 🔒 **Local Models** | Models in Ollama on this computer, free and private. **Chat** talks to the model directly, in seconds. **Agent** runs Claude Code's agent on the local model, sandboxed so it reaches only this computer. Download models from the Local Models card; a local lead hires only local helpers. See [docs/local-models.md](docs/local-models.md). |
-| 👥 **Accounts** | Sign in to more than one Claude Code or Codex account and switch between them without signing out, from Providers or the model menu. Every account shares your settings, MCP servers, skills and history; only the sign-in differs. Switching in the model menu moves the current conversation to the other account. |
+| 🎨 **Local Image Generation** | Image models (FLUX.2 [klein], Z-Image Turbo) on Macs with Apple silicon, free and offline, set up from the card in Providers. Add a **Local Artist** helper to any team to hand it picture work, and every Claude Code and Codex session gets a **Local images** connection to make pictures itself (on by default, off per session under Skills and connections). See [docs/local-images.md](docs/local-images.md). |
+| 👥 **Accounts** | Sign in to more than one Claude Code, Codex or Gemini account and switch between them without signing out, from Providers or the model menu. Every account shares your settings, MCP servers, skills and history; only the sign-in differs. Switching in the model menu moves the current conversation to the other account. |
 | 🧭 **Big Thing** | A long-horizon goal runner: drop in a plan document and the agent turns it into milestones and tasks with their dependencies and checks; press Start and it runs to the end on its own — see [Big Thing](#big-thing) below. |
 | 🧠 **Shared memory** | One project memory — decisions, conventions, facts — that the orchestrator, its workers and you read and write (`memory_read`, `memory_write`), plus a live task board. |
 | 🖼️ **Inline images** | Images agents generate or read show up right in the transcript, including Codex's generated images. |
@@ -89,22 +90,33 @@ flowchart LR
 
 ### Share a tab from Chrome
 
-1. In a conversation, open **Web → Add to Chrome** and install [OpenCode Browse](https://chromewebstore.google.com/detail/browse/mfnicocicmmlkpjnaffgihfjhdgjkdjg). Windows x64 includes the Browse 0.1.5 native companion. On macOS install the [official CLI](https://opencode.ai/product/browse) at `~/.local/bin/browse`.
+1. In a conversation, open **Web → Add to Chrome** and install [OpenCode Browse](https://chromewebstore.google.com/detail/browse/mfnicocicmmlkpjnaffgihfjhdgjkdjg). The Windows x64 and macOS apps include the Browse 0.1.5 native companion.
 2. If Chrome is not paired yet, choose **Pair OpenCode Browse**. In the extension options open **Advanced**, enter the displayed relay address and code, and click **Connect**. This pairs the browser profile once.
 3. On the desired Chrome tab, click the Browse toolbar icon to lend it. In the conversation click **Show lent tabs** and choose that tab. Give the agent a task in that conversation.
 4. You and the agent can interact with the same tab. Switching Chrome tabs keeps the agent on the tab you chose. Use **Return to built-in browser** to detach the chat. Clicking the Browse toolbar icon again withdraws the tab from Browse itself.
 
-ThingMaker pins the lent Chrome target to one chat. Its isolated searches and visual reads continue independently. OpenCode Browse's extension and relay are maintained by Anomaly under the MIT license.
+ThingMaker pins the lent Chrome tab to one chat and the site you selected. Choosing another site requires lending it again. The agent can read the main document and use visible controls. You handle controls that require trusted keyboard input and interactions inside embedded frames. Its isolated searches and visual reads continue independently. OpenCode Browse's extension and relay are maintained by Anomaly under the MIT license.
+
+### Resuming an older Claude or Codex session
+
+ThingMaker saves each new session’s selection of skills and MCP servers, including
+the choice to inherit the provider’s configuration. Resuming or forking restores
+that selection. For older sessions, Big Thing can recover the selection from a
+saved team with a matching lead. If the original selection is unknown, the session
+reopens with the provider's inherited configuration, as before. If Claude Code reports that
+its adapter cannot enforce the selection, update the adapter. To choose tools again,
+start a new session from the desired team preset, or start a new session using
+the provider’s inherited configuration.
 
 ### Shared Web tab
 
-Open **Web** next to **Crew** and **Screen** in a desktop conversation. Claude Code and Codex receive per-session MCP tools for search, citation and navigation, including when their configured model comes from a third-party endpoint. A model must support tool calls. In Local Models, choose **Agent** to search and read the web by default. Each attachment has its own browser. If you customize the agent’s resources, select **ThingMaker Web** to include web access.
+Open **Web** next to **Crew** and **Screen** in a desktop conversation. Claude Code and Codex receive per-session MCP tools for search, citation and navigation, including when their configured model comes from a third-party endpoint. A model must support tool calls. Local agents stay offline by default. Each attachment has its own browser. If you customize the agent’s resources, select **ThingMaker Web** to include web access.
 
 Click the shared page, scroll, type, paste, change a selection or enter an address while the agent works. Both see the current page. Closing the panel keeps the page available to the agent. Stopping the session closes its browser.
 
-The Windows x64 installer includes its own Node.js, Chromium headless shell, MCP libraries and PDF reader. Open **Open web browser** on the home or project screen to search or visit a URL before setting up an AI provider. Agent searches and JavaScript-rendered source reads run in the background and preserve the shared page, including unsaved form input. For charts or diagrams, vision-capable agents can call `web_read` with `screenshot: true` to receive a PNG of the viewport. An optional `scroll_y` selects content below the fold. The address bar searches Bing in the shared page. They require internet access. The private runtime does not use the system Node.js, a developer checkout, Docker or a SearXNG service. Agent-driven browsing requires a configured tool-capable agent.
+The Windows x64 installer and the macOS app include their own Node.js, Chromium headless shell, MCP libraries and PDF reader. Open **Open web browser** on the home or project screen to search or visit a URL before setting up an AI provider. Agent searches and JavaScript-rendered source reads run in the background and preserve the shared page, including unsaved form input. For charts or diagrams, vision-capable agents can call `web_read` with `screenshot: true` to receive a PNG of the viewport. An optional `scroll_y` selects content below the fold. The address bar searches Bing in the shared page. They require internet access. The private runtime does not use the system Node.js, a developer checkout, Docker or a SearXNG service. Agent-driven browsing requires a configured tool-capable agent.
 
-On macOS the current integration uses a separately built web-mcp installation in `~/repos/web-mcp` or `THINGMAKER_WEB_MCP_DIR`, with Node.js, Playwright Chromium and a SearXNG instance. Set `WEB_SCOUT_SEARXNG_URL` to override the search endpoint.
+The shared Web tab and standalone browser are available on Windows x64 and macOS.
 
 ## Big Thing
 
@@ -178,7 +190,13 @@ which worker did each task, and the project memory.
 - **Codex:** install the [ChatGPT app](https://openai.com/chatgpt/download/)
   (its `codex` is found automatically) or the `codex` CLI, and sign in.
 - **Gemini:** install Google's Antigravity and sign in to its `agy` CLI; the
-  quota is your Google account's, shared with the Antigravity app.
+  quota is your Google account's, shared with the Antigravity app. To add
+  another Google account, choose **Add account** in ThingMaker's Providers
+  panel. Complete Antigravity's setup in the embedded terminal, open its
+  sign-in URL in your browser, paste the returned code, then choose **Done
+  signing in**. Added accounts keep private sign-ins; the main account
+  continues to use the Antigravity app's sign-in. CLI settings, MCP servers,
+  skills and conversation history are shared.
 
 ### 2. Install ThingMaker
 
@@ -299,6 +317,25 @@ nothing is reachable until you turn phone access on.
 2. **Connect the computer.** In **Settings → Phone**: turn on phone access,
    choose *Direct, through my own tunnel*, paste the public address (and an
    Access service token if your tunnel is behind Cloudflare Access), and save.
+
+**Run a named Cloudflare tunnel in the background on Windows**
+
+For an existing locally managed tunnel with a YAML configuration, copy
+[`run-thingmaker-tunnel-hidden.vbs`](scripts/run-thingmaker-tunnel-hidden.vbs)
+to a permanent location, such as `%USERPROFILE%\.cloudflared`. In Windows
+Task Scheduler, create a task for your user with an **At log on** trigger, or
+edit your existing tunnel task. Set its **Start a program** action to:
+
+- **Program/script** `wscript.exe`
+- **Add arguments** `//B //NoLogo "C:\path\to\run-thingmaker-tunnel-hidden.vbs" "C:\path\to\cloudflared.exe" "C:\path\to\thingmaker.yml"`
+
+Replace the example paths with your own. Set **If the task is already
+running** to **Do not start a new instance** and disable the task's execution
+time limit. For an existing task, stop its previous invocation before running
+the updated action. The launcher runs Cloudflare without a console and
+restarts it five seconds after it exits. With ThingMaker running, verify
+that `/v1/hello` at your public HTTPS address returns the host's details
+(include your Cloudflare Access headers if required).
 
 **Then, either way**
 
