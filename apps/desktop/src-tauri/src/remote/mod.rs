@@ -120,6 +120,18 @@ pub fn phone_url(config: &RemoteConfig) -> Option<String> {
     }
 }
 
+/// The phone screens as a web page, opening on the pairing form with this
+/// code filled in. The code is in the fragment, so it never reaches a server.
+pub fn browser_pair_url(config: &RemoteConfig, code: &str) -> Option<String> {
+    phone_url(config).map(|url| format!("{url}/app/#pair={code}"))
+}
+
+fn qr(text: &str) -> String {
+    qrcode::QrCode::new(text.as_bytes())
+        .map(|code| code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).quiet_zone(true).build())
+        .unwrap_or_default()
+}
+
 /// Development builds only: a standing pairing code from the environment, so
 /// an emulator can pair without scanning. Compiled out of the app you install.
 fn dev_pairing() -> Option<Pairing> {
@@ -162,6 +174,10 @@ pub struct PairingView {
     /// What the QR encodes, for a phone that types it in instead.
     payload: String,
     qr_svg: String,
+    /// The phone screens in a browser (an iPhone's Safari), with the code in
+    /// the address. It carries no Access token: a browser cannot send one.
+    browser_url: Option<String>,
+    browser_qr_svg: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -398,10 +414,10 @@ impl RemoteState {
             "accessSecret": config.access_client_secret,
         })
         .to_string();
-        let qr_svg = qrcode::QrCode::new(format!("thingmaker-pair:{payload}").as_bytes())
-            .map(|code| code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).quiet_zone(true).build())
-            .unwrap_or_default();
-        PairingView { code: pairing.code.clone(), expires_at: pairing.expires_at, payload, qr_svg }
+        let qr_svg = qr(&format!("thingmaker-pair:{payload}"));
+        let browser_url = browser_pair_url(config, &pairing.code);
+        let browser_qr_svg = browser_url.as_deref().map(qr);
+        PairingView { code: pairing.code.clone(), expires_at: pairing.expires_at, payload, qr_svg, browser_url, browser_qr_svg }
     }
 
     /// The addresses the bridge should be on right now.
@@ -609,6 +625,14 @@ mod tests {
         assert_eq!(phone_url(&config).as_deref(), Some("https://t.example.com"));
         let saved: RemoteConfig = serde_json::from_str(r#"{"enabled":true,"relayUrl":"https://r.workers.dev"}"#).unwrap();
         assert_eq!(saved.mode, ConnectionMode::Relay, "a configuration from before the modes keeps the relay");
+    }
+
+    #[test]
+    fn a_browser_pairs_from_the_screens_address_with_the_code_in_the_fragment() {
+        let mut config = RemoteConfig { enabled: true, relay_url: Some("https://r.workers.dev".into()), ..RemoteConfig::default() };
+        assert_eq!(browser_pair_url(&config, "ABCDEFGHJK").as_deref(), Some("https://r.workers.dev/app/#pair=ABCDEFGHJK"));
+        config.mode = ConnectionMode::Direct;
+        assert_eq!(browser_pair_url(&config, "ABCDEFGHJK"), None, "no address in this mode yet, no link");
     }
 
     #[test]
