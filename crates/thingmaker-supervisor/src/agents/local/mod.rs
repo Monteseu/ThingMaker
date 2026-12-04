@@ -16,12 +16,31 @@ pub mod chat_agent;
 pub mod images;
 pub mod images_mcp;
 pub mod ollama;
+pub mod opencode;
 pub mod recommended;
 pub mod sandbox;
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// OS permissions of a local agent. Missing settings from earlier releases stay sandboxed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAccess {
+    #[default]
+    Sandbox,
+    User,
+}
+
+impl LocalAccess {
+    pub fn home(self, data_dir: &Path) -> PathBuf {
+        match self {
+            Self::Sandbox => local_home(data_dir),
+            Self::User => data_dir.join("local-models-user"),
+        }
+    }
+}
 
 /// How a local model runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,17 +97,22 @@ pub fn parse_model(id: &str) -> (LocalKind, &str) {
     if let Some(name) = id.strip_prefix(images::PREFIX) {
         return (LocalKind::Image, name);
     }
-    if let Some(name) = id.strip_prefix("@agent/@codex/").or_else(|| id.strip_prefix(AGENT_PREFIX)) {
+    if let Some(name) = id.strip_prefix("@agent/@opencode/").or_else(|| id.strip_prefix("@agent/@codex/")).or_else(|| id.strip_prefix(AGENT_PREFIX)) {
         (LocalKind::Agent, name)
     } else {
         (LocalKind::Chat, id.strip_prefix(CHAT_PREFIX).unwrap_or(id))
     }
 }
 
-pub fn agent_harness(id: &str) -> Option<crate::agents::Provider> {
-    id.starts_with(AGENT_PREFIX).then(|| if id.starts_with("@agent/@codex/") {
-        crate::agents::Provider::Codex
-    } else { crate::agents::Provider::Claude })
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentHarness { Claude, Codex, Opencode }
+
+pub fn agent_harness(id: &str) -> Option<AgentHarness> {
+    let suffix = id.strip_prefix(AGENT_PREFIX)?;
+    Some(if suffix.starts_with("@opencode/") { AgentHarness::Opencode }
+        else if suffix.starts_with("@codex/") { AgentHarness::Codex }
+        else { AgentHarness::Claude })
 }
 
 pub fn model_id(kind: LocalKind, name: &str) -> String {
@@ -219,7 +243,7 @@ pub fn find_ollama(home: &Path) -> Option<PathBuf> {
 /// Whether a local session's conversation exists, for a resume: a chat's
 /// file, or the agent's Claude Code transcript.
 pub fn conversation_exists(home: &Path, root: &Path, session_id: &str) -> bool {
-    crate::agents::codex::transcript_usage::find_rollout(&home.join("codex"), session_id).is_some()
+    opencode::conversation_exists(home, root, session_id) || crate::agents::codex::transcript_usage::find_rollout(&home.join("codex"), session_id).is_some()
         || chat_file(home, session_id).is_some_and(|path| path.is_file())
         || crate::agents::claude::transcript_usage::transcript_path_in(&LocalTarget::claude_dir(home), root, session_id).is_file()
 }
@@ -249,7 +273,7 @@ pub fn catalog(models: &[ollama::LocalModel], claude: bool, codex: bool) -> Vec<
             is_default: false,
         });
         if model.uses_tools() {
-            for (prefix, harness, available) in [(AGENT_PREFIX, "Claude Code", claude), ("@agent/@codex/", "Codex", codex)] {
+            for (prefix, harness, available) in [(AGENT_PREFIX, "Claude Code", claude), ("@agent/@codex/", "Codex", codex), ("@agent/@opencode/", "OpenCode", true)] {
                 if !available { continue }
                 out.push(crate::agents::auth::ProviderModel {
                     id: format!("{prefix}{}", model.name),
@@ -376,7 +400,7 @@ mod tests {
         let model = |name: &str, capabilities: &[&str]| ollama::LocalModel { name: name.into(), family: String::new(), parameter_size: "8B".into(), quantization: "Q4_K_M".into(), size_bytes: 5_200_000_000, context_length: Some(40960), capabilities: capabilities.iter().map(|c| c.to_string()).collect(), kv_bytes_per_token: 147_456 };
         let list = catalog(&[model("gemma3:4b", &["completion", "vision"]), model("qwen3:8b", &["completion", "tools", "thinking"])], true, true);
         let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["@chat/gemma3:4b", "@chat/qwen3:8b", "@agent/qwen3:8b", "@agent/@codex/qwen3:8b"]);
+        assert_eq!(ids, ["@chat/gemma3:4b", "@chat/qwen3:8b", "@agent/qwen3:8b", "@agent/@codex/qwen3:8b", "@agent/@opencode/qwen3:8b"]);
         assert!(list[0].input_image);
         assert_eq!(list[1].efforts, ["off", "on"], "a model that thinks gets Think in a chat");
         assert!(list[2].efforts.is_empty());

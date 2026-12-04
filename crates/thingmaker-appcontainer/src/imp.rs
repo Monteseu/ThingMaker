@@ -25,12 +25,12 @@ use crate::PROFILE_NAME;
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
 const ALREADY_EXISTS: i32 = 0x800700B7u32 as i32;
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// The container's SID, owned and freed on drop.
-struct Sid(PSID);
+pub(super) struct Sid(pub(super) PSID);
 
 impl Drop for Sid {
     fn drop(&mut self) {
@@ -40,7 +40,7 @@ impl Drop for Sid {
     }
 }
 
-fn container_sid() -> Result<Sid, String> {
+pub(super) fn container_sid() -> Result<Sid, String> {
     let name = wide(PROFILE_NAME);
     let display = wide("ThingMaker Local Models");
     let description = wide("Local models in ThingMaker: reaches only this computer.");

@@ -20,6 +20,7 @@ name = "thingmaker-local-chat"
 path = "src/bin/thingmaker-local-chat.rs"
 
 [dependencies]
+dunce = "=1.0.5"
 thingmaker-appcontainer = { path = "../thingmaker-appcontainer" }
 tokio = { workspace = true }
 serde = { workspace = true }

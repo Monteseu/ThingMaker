@@ -97,7 +97,7 @@ fn private_mode() -> PrivateMode {
 pub async fn local_status(state: State<'_, AppState>) -> CommandResult<LocalStatus> {
     let storage = state.inner_arc();
     let installed = state.resolve_provider(thingmaker_supervisor::agents::Provider::Local).is_ok();
-    let agents_available = [thingmaker_supervisor::agents::Provider::Claude, thingmaker_supervisor::agents::Provider::Codex].into_iter().any(|provider| state.resolve_provider(provider).is_ok());
+    let agents_available = local::opencode::binary().is_ok() || [thingmaker_supervisor::agents::Provider::Claude, thingmaker_supervisor::agents::Provider::Codex].into_iter().any(|provider| state.resolve_provider(provider).is_ok());
     tauri::async_runtime::spawn_blocking(move || {
         let ollama = Ollama::local();
         let memory = local::memory_bytes();
@@ -254,4 +254,10 @@ pub fn local_set_window(name: String, tokens: u64, state: State<'_, AppState>) -
         return Err(DesktopError::unsupported("that is not a context window size"));
     }
     state.with_storage(|storage| storage.setting_set(local::WINDOW_SETTING, name.trim(), &tokens)).map_err(|error| DesktopError::io(error.to_string()))
+}
+
+#[tauri::command]
+pub async fn local_opencode_version(update: bool) -> CommandResult<serde_json::Value> {
+    tokio::task::spawn_blocking(move || local::opencode::version(update)).await
+        .map_err(|e| DesktopError::io(e.to_string()))?.map_err(DesktopError::not_ready)
 }

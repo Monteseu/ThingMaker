@@ -115,3 +115,8 @@ mod tests {
         assert!(!listed_in(output, "S-1-15-2-9"));
     }
 }
+
+#[cfg(windows)]
+mod attributes;
+#[cfg(windows)]
+pub use attributes::{prepare_opencode_paths, grant_opencode_paths, ATTRIBUTES_ARG};

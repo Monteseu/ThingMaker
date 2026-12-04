@@ -86,7 +86,7 @@ export function storedSelection(selection: MemberResourceSelection): MemberResou
 /** Which member-resources catalog a member's skills and MCP servers come
  * from: its provider's, or for a local agent its harness's. Null for a member
  * that cannot be given a selection (Gemini, a local model that only chats). */
-export type ResourceHarness = "claude" | "codex" | "local:claude" | "local:codex";
+export type ResourceHarness = "claude" | "codex" | "local:claude" | "local:codex" | "local:opencode";
 export function resourceHarness(provider: Provider, model: string | undefined): ResourceHarness | null {
   if (provider === "claude" || provider === "codex") return provider;
   if (provider === "local") {
