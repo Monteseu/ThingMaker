@@ -108,6 +108,7 @@ pub struct ClaudeLaunchOptions {
     /// A Local Models session (`Provider::Local`): a chat started as
     /// ThingMaker's own chat agent, or Claude Code pointed at Ollama.
     pub local: Option<crate::agents::local::LocalTarget>,
+    pub local_thinking: crate::agents::local::ollama::Thinking,
     /// The account's settings folder (`CLAUDE_CONFIG_DIR`) when it is not
     /// the person's own; see `agents::accounts`.
     pub config_dir: Option<PathBuf>,
@@ -134,6 +135,7 @@ impl ClaudeLaunchOptions {
             disallowed_tools: Vec::new(),
             append_system_prompt: None,
             local: None,
+            local_thinking: Default::default(),
             config_dir: None,
             resources: None,
             opencode: false,
@@ -198,11 +200,12 @@ impl ClaudeLaunchOptions {
         // fit its window and could carry its work off the computer.
         if self.local.is_some() {
             claude_options.insert("settingSources".into(), serde_json::json!(["user"]));
-            // Claude Code then sends "thinking: disabled", which Ollama
-            // honours: a thinking model answered a sum in 0.4 s without it
-            // and 44 s with it. And no predicted follow-up, which would be a
-            // second request on the same GPU every turn.
-            claude_options.insert("thinking".into(), serde_json::json!({ "type": "disabled" }));
+            let thinking = match self.effort.as_deref() {
+                None | Some("off") => serde_json::json!({ "type": "disabled" }),
+                Some("on") => serde_json::json!({ "type": "enabled", "budgetTokens": 1024 }),
+                Some(_) => serde_json::json!({ "type": "adaptive" }),
+            };
+            claude_options.insert("thinking".into(), thinking);
             claude_options.insert("promptSuggestions".into(), serde_json::json!(false));
         }
         if !claude_options.is_empty() {
@@ -214,7 +217,9 @@ impl ClaudeLaunchOptions {
         // thinking takes most of a turn (Phase 0: 795 output tokens for
         // "say hi" with it, 181 without). Qwen3 reads `/no_think` as that
         // switch; models that do not know it ignore it.
-        if self.local.as_ref().is_some_and(|local| local.kind == crate::agents::local::LocalKind::Agent) {
+        if self.local.as_ref().is_some_and(|local| local.kind == crate::agents::local::LocalKind::Agent)
+            && matches!(self.effort.as_deref(), None | Some("off"))
+        {
             append = Some(match append {
                 Some(text) => format!("{text}\n\n/no_think"),
                 None => "/no_think".to_string(),

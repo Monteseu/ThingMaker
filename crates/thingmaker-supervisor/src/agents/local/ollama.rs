@@ -51,9 +51,80 @@ pub struct LocalModel {
     pub context_length: Option<u64>,
     /// Ollama's capability names: `completion`, `tools`, `vision`, `thinking`, …
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub thinking: Thinking,
     /// Memory each token of context window takes (the KV cache), from the
     /// model's shape; typical 8B values where Ollama does not say.
     pub kv_bytes_per_token: u64,
+}
+
+/// Model-owned controls from Ollama's `/api/show`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thinking {
+    pub levels: Vec<String>,
+    pub default: Option<String>,
+}
+
+impl Thinking {
+    fn from_model(show: &Value, thinks: bool, family: &str) -> Self {
+        let id = |value: &Value| match value {
+            Value::Bool(value) => Some(if *value { "on" } else { "off" }.to_owned()),
+            Value::String(value) if !value.is_empty() && value != "default" => Some(value.clone()),
+            _ => None,
+        };
+        if let Some(values) = show["thinking"]["values"].as_array() {
+            let levels: Vec<_> = values.iter().filter_map(id).collect();
+            if levels.iter().all(|level| level == "off") {
+                return Self::default();
+            }
+            return Self { default: id(&show["thinking"]["default"]).filter(|level| levels.contains(level)), levels };
+        }
+        if thinks && family == "gptoss" {
+            return Self { levels: ["low", "medium", "high"].map(str::to_owned).into(), default: Some("medium".into()) };
+        }
+        if thinks {
+            return Self { levels: vec!["off".into(), "on".into()], default: Some("on".into()) };
+        }
+        Self::default()
+    }
+
+    pub fn select(&self, wanted: Option<&str>) -> Option<&str> {
+        wanted.and_then(|wanted| self.levels.iter().find(|level| *level == wanted)).map(String::as_str)
+            .or(self.default.as_deref())
+    }
+
+    pub fn config_option(&self, selected: Option<&str>) -> Option<Value> {
+        let current = self.select(selected)?;
+        let choices: Vec<_> = self.levels.iter().map(|value| {
+            let name = match value.as_str() {
+                "on" => "Think on",
+                "off" => "Think off",
+                _ => value,
+            };
+            json!({ "value": value, "name": name })
+        }).collect();
+        Some(json!({
+            "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+            "currentValue": current, "options": choices
+        }))
+    }
+
+    pub fn native(level: &str) -> Value {
+        match level {
+            "off" => Value::Bool(false),
+            "on" => Value::Bool(true),
+            level => Value::String(level.into()),
+        }
+    }
+
+    /// Both OpenAI-compatible endpoints accept these spellings for switches.
+    pub fn openai(level: &str) -> &str {
+        match level {
+            "off" => "none",
+            "on" => "high",
+            level => level,
+        }
+    }
 }
 
 impl LocalModel {
@@ -125,6 +196,8 @@ pub struct ChatUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub context_length: Option<u64>,
 }
 
 /// How a chat ended.
@@ -253,6 +326,14 @@ impl Ollama {
             .collect())
     }
 
+    fn loaded_context_length(&self, model: &str) -> Option<u64> {
+        let response = self.client.get(self.url("/api/ps")).timeout(Duration::from_secs(1)).send().ok()?;
+        let ps = read_json(response).ok()?;
+        ps.get("models")?.as_array()?.iter()
+            .find(|entry| entry.get("name").and_then(Value::as_str) == Some(model))?
+            .get("context_length")?.as_u64().filter(|size| *size > 0)
+    }
+
     /// Releases the exact served model from memory without deleting it.
     pub fn unload(&self, model: &str) -> Result<(), String> {
         self.post("/api/generate", &json!({ "model": model, "keep_alive": 0, "stream": false }))?;
@@ -338,10 +419,10 @@ impl Ollama {
     /// Streams a chat reply into `on_chunk` until it is done or `cancel` is
     /// set. `num_ctx` sets the window for this request; `think` turns a
     /// thinking model's thinking on or off.
-    pub fn chat(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u64>, think: Option<bool>, cancel: &AtomicBool, mut on_chunk: impl FnMut(ChatChunk)) -> Result<ChatEnd, String> {
+    pub fn chat(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u64>, effort: Option<&str>, cancel: &AtomicBool, mut on_chunk: impl FnMut(ChatChunk)) -> Result<ChatEnd, String> {
         let mut body = json!({ "model": model, "messages": messages, "stream": true });
-        if let Some(think) = think {
-            body["think"] = json!(think);
+        if let Some(effort) = effort {
+            body["think"] = Thinking::native(effort);
         }
         if let Some(num_ctx) = num_ctx {
             body["options"] = json!({ "num_ctx": num_ctx });
@@ -367,10 +448,13 @@ impl Ollama {
                 on_chunk(ChatChunk::Text(text.to_string()));
             }
             if value.get("done").and_then(Value::as_bool) == Some(true) {
+                let served = value.get("model").and_then(Value::as_str).unwrap_or(model);
                 return Ok(ChatEnd::Done(ChatUsage {
+                    // The native API includes cache hits in the prompt count.
                     input_tokens: value.get("prompt_eval_count").and_then(Value::as_u64).unwrap_or(0),
                     output_tokens: value.get("eval_count").and_then(Value::as_u64).unwrap_or(0),
                     duration_ms: value.get("total_duration").and_then(Value::as_u64).unwrap_or(0) / 1_000_000,
+                    context_length: self.loaded_context_length(served),
                 }));
             }
         }
@@ -394,15 +478,19 @@ fn model_from(name: &str, entry: &Value, details: &Value, show: &Value) -> Local
     let value = number(".attention.value_length").unwrap_or(head_dim);
     // Keys and values for every layer, at two bytes each (f16).
     let kv_bytes_per_token = blocks * kv_heads * (key + value) * 2;
+    let family = text(details.get("family"));
+    let capabilities: Vec<String> = show.get("capabilities").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let thinking = Thinking::from_model(show, capabilities.iter().any(|value| value == "thinking"), &family);
     LocalModel {
         kv_bytes_per_token,
         name: name.to_string(),
-        family: text(details.get("family")),
+        family,
         parameter_size: text(details.get("parameter_size")),
         quantization: text(details.get("quantization_level")),
         size_bytes: entry.get("size").and_then(Value::as_u64).unwrap_or(0),
         context_length,
-        capabilities: show.get("capabilities").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+        capabilities,
+        thinking,
     }
 }
 
@@ -535,5 +623,19 @@ mod tests {
         assert_eq!(model.parameter_size, "8.0B");
         let llama = json!({ "model_info": { "llama.block_count": 32, "llama.attention.head_count": 32, "llama.attention.head_count_kv": 8, "llama.embedding_length": 4096 } });
         assert_eq!(model_from("llama3.1:8b", &entry, &details, &llama).kv_bytes_per_token, 131_072, "Phase 0 measured about 4 GB more at 32k");
+    }
+
+    #[test]
+    fn thinking_distinguishes_named_levels_boolean_controls_and_disabled_models() {
+        let named = Thinking::from_model(&json!({"thinking":{"values":[false,"low","xhigh"],"default":"low"}}), true, "");
+        assert_eq!(named.levels, ["off", "low", "xhigh"]);
+        assert_eq!(named.select(Some("high")), Some("low"));
+        assert_eq!(Thinking::native("xhigh"), json!("xhigh"));
+        let boolean = Thinking::from_model(&json!({"thinking":{"values":[false,true],"default":true}}), true, "");
+        assert_eq!(boolean.select(None), Some("on"));
+        assert_eq!(Thinking::native("on"), json!(true));
+        assert_eq!(Thinking::openai("off"), "none");
+        assert!(Thinking::from_model(&json!({"thinking":{"values":[false],"default":false}}), false, "").levels.is_empty());
+        assert_eq!(Thinking::from_model(&json!({}), true, "gptoss").levels, ["low", "medium", "high"]);
     }
 }

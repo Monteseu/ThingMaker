@@ -100,6 +100,8 @@ pub(super) struct LocalSessionSetup {
     #[serde(default)]
     pub local_access: LocalAccess,
     pub resources: Option<ResourceSelection>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -335,6 +337,16 @@ fn local_launch(
     };
     let chosen = state.with_storage(|storage| storage.setting_get::<u64>(local::WINDOW_SETTING, &name)).ok().flatten();
     let window = local::window_for(&name, chosen);
+    let thinking = if kind == LocalKind::Image {
+        Default::default()
+    } else {
+        let name = name.clone();
+        let harness = local::agent_harness(&id);
+        std::thread::spawn(move || {
+            local::ollama::Ollama::local().model(&name).map(|model| local::thinking_for(&model, harness)).unwrap_or_default()
+        }).join().unwrap_or_default()
+    };
+    let effort = thinking.select(effort.as_deref()).map(str::to_owned);
     match kind {
         LocalKind::Image => {
             let image = local::images::model(&name).ok_or_else(|| DesktopError::not_ready(format!("{name} is not an image model ThingMaker knows")))?;
@@ -367,6 +379,8 @@ fn local_launch(
             let target = target_for(&binary, &programs)?;
             let mut options = ClaudeLaunchOptions::new(root, binary, vec!["acp".into(), "--pure".into()]);
             options.opencode = true;
+            options.effort = effort;
+            options.local_thinking = thinking;
             options.local_access = access;
             options.reserved = reserved;
             options.resume = resume;
@@ -388,6 +402,8 @@ fn local_launch(
             let target = target_for(&binary, &programs)?;
             let mut options = CodexLaunchOptions::new(root, binary);
             options.local = true;
+            options.effort = effort;
+            options.local_thinking = thinking;
             options.local_access = access;
             options.resources = Some(Default::default());
             options.codex_home = Some(codex_home);
@@ -412,6 +428,7 @@ fn local_launch(
             let target = target_for(&adapter.program, &programs)?;
 
             let mut options = ClaudeLaunchOptions::new(root, adapter.program.clone(), adapter.prefix_args.clone());
+            options.effort = effort;
             options.local_access = access;
             options.reserved = reserved;
             options.permission_mode = permission_for(record);
@@ -586,13 +603,16 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
         OpenRequestMode::New | OpenRequestMode::Fork { .. } => None,
     };
     let (model, selection) = state.with_storage(|s| restore_setup(s, recorded.as_ref(), model, request.resources.clone()))?;
+    let model = if provider == Provider::Local { model.or_else(thingmaker_supervisor::agents::local::first_installed) } else { model };
     // A local session keeps the permissions it was started with; a new one
     // takes what was asked for, and anything older stays sandboxed.
-    let saved_access = match recorded.as_ref().filter(|row| row.provider == Provider::Local) {
-        Some(row) => state.with_storage(|s| s.setting_get::<LocalSessionSetup>("localSessionSetup", &row.id)).map_err(storage_error)?.map(|saved| saved.local_access),
+    let saved_local = match recorded.as_ref().filter(|row| row.provider == Provider::Local) {
+        Some(row) => state.with_storage(|s| s.setting_get::<LocalSessionSetup>("localSessionSetup", &row.id)).map_err(storage_error)?,
         None => None,
     };
-    let local_access = saved_access.unwrap_or(if matches!(request.mode, OpenRequestMode::New) { request.local_access } else { LocalAccess::Sandbox });
+    let local_access = saved_local.as_ref().map(|saved| saved.local_access)
+        .unwrap_or(if matches!(request.mode, OpenRequestMode::New) { request.local_access } else { LocalAccess::Sandbox });
+    let effort = saved_local.and_then(|saved| saved.effort).or(effort);
     let resolved = super::member_resources::resolve_for(&state, Path::new(&record.canonical_root), provider, model.as_deref(), selection.as_ref(), local_access)?;
     let opened_model = model.clone();
     let (target, mut launch) = build_launch_with_access(&state, &record, provider, model, effort, resume, session_id.clone(), &account_id, local_access)?;
@@ -639,6 +659,7 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
         }
     }
     let config_access = launch.local_access().unwrap_or_default();
+    let local_effort = launch.deferred_effort().map(str::to_owned);
     config.launch = launch;
     #[cfg(windows)]
     if let Err(error) = super::local_mcp::prepare(state, &mut config).await {
@@ -672,7 +693,7 @@ async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<O
         .with_storage(|storage| storage.session_upsert_with_resources(&record.id, &recorded_id, origin, provider, selection.as_ref()))
         .map_err(storage_error)?;
     let local_setup = opened_model.as_ref().filter(|_| provider == Provider::Local)
-        .map(|model| LocalSessionSetup { model: model.clone(), resources: selection, local_access: config_access });
+        .map(|model| LocalSessionSetup { model: model.clone(), resources: selection, local_access: config_access, effort: local_effort });
     if let Some(setup) = &local_setup {
         state.with_storage(|s| s.setting_set("localSessionSetup", &desktop_session.id, setup)).map_err(storage_error)?;
     }
@@ -1587,7 +1608,7 @@ mod recovery_tests {
         let dest = db.workspace_upsert("destination", "destination", "destination").unwrap();
         let row = db.session_upsert(&source.id, "thread", SessionOrigin::Desktop, Provider::Local).unwrap();
         let selection = ResourceSelection { skills: vec!["skill:user:art".into()], mcps: vec![], ..Default::default() };
-        let setup = LocalSessionSetup { model: "@agent/@codex/gemma".into(), local_access: LocalAccess::User, resources: Some(selection.clone()) };
+        let setup = LocalSessionSetup { model: "@agent/@codex/gemma".into(), local_access: LocalAccess::User, resources: Some(selection.clone()), effort: Some("high".into()) };
         db.setting_set("localSessionSetup", &row.id, &setup).unwrap();
         db.session_upsert(&dest.id, "thread", SessionOrigin::Desktop, Provider::Local).unwrap();
         let origin = ForkSource {workspace_id: source.id.clone(), agent_session_id: "thread".into()};

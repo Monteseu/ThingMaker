@@ -38,6 +38,7 @@ pub struct CodexLaunchOptions {
     pub codex_home: Option<PathBuf>,
     /// Route this sandboxed app-server to the local Ollama Responses API.
     pub local: bool,
+    pub local_thinking: crate::agents::local::ollama::Thinking,
     pub local_access: crate::agents::local::LocalAccess,
     /// Developer instructions for the thread: an orchestrator's briefing on
     /// its team.
@@ -65,6 +66,7 @@ impl CodexLaunchOptions {
             resume: None,
             permission_mode: PermissionStance::ReadOnly,
             local: false,
+            local_thinking: Default::default(),
             local_access: Default::default(),
             codex_home: None,
             developer_instructions: None,

@@ -23,7 +23,7 @@ use std::{
 
 use serde_json::{json, Value};
 
-use super::ollama::{ChatChunk, ChatEnd, ChatMessage, Ollama};
+use super::ollama::{ChatChunk, ChatEnd, ChatMessage, Ollama, Thinking};
 
 /// The argument that starts this executable as the chat agent.
 pub const CHAT_ARG: &str = "--thingmaker-local-chat";
@@ -40,9 +40,8 @@ const MAX_FILE_CHARS: usize = 200_000;
 /// What the agent needs from Ollama; tests stand in for it.
 pub trait ChatBackend: Send + Sync {
     fn models(&self) -> Vec<String>;
-    /// Whether the model can think before answering (and so can be told not to).
-    fn thinks(&self, model: &str) -> bool;
-    fn chat(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u64>, think: Option<bool>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String>;
+    fn thinking(&self, _model: &str) -> Thinking { Thinking::default() }
+    fn chat(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u64>, effort: Option<&str>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String>;
     /// How the model menu names a model; Ollama's names are already readable.
     fn display_name(&self, model: &str) -> String {
         model.to_string()
@@ -54,12 +53,12 @@ impl ChatBackend for Ollama {
         Ollama::models(self).map(|models| models.into_iter().map(|model| model.name).collect()).unwrap_or_default()
     }
 
-    fn thinks(&self, model: &str) -> bool {
-        Ollama::model(self, model).map(|model| model.capabilities.iter().any(|capability| capability == "thinking")).unwrap_or(false)
+    fn thinking(&self, model: &str) -> Thinking {
+        Ollama::model(self, model).map(|model| super::thinking_for(&model, None)).unwrap_or_default()
     }
 
-    fn chat(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u64>, think: Option<bool>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
-        Ollama::chat(self, model, messages, num_ctx, think, cancel, on_chunk)
+    fn chat(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u64>, effort: Option<&str>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
+        Ollama::chat(self, model, messages, num_ctx, effort, cancel, on_chunk)
     }
 }
 
@@ -81,9 +80,7 @@ impl ChatConfig {
 
 struct Session {
     model: String,
-    /// Whether a model that thinks may do so. Off by default: on a laptop,
-    /// thinking can take most of a reply's time.
-    think: bool,
+    effort: Option<String>,
     messages: Vec<ChatMessage>,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -172,8 +169,8 @@ impl Agent {
                 let new_id = uuid::Uuid::new_v4().to_string();
                 let model = self.config.model.clone();
                 self.store(&new_id, &model, &[]);
-                self.sessions.lock().unwrap().insert(new_id.clone(), Session { model: model.clone(), think: false, messages: Vec::new(), cancel: None });
-                self.reply(id, json!({ "sessionId": new_id, "configOptions": self.options(&model, false) }));
+                self.sessions.lock().unwrap().insert(new_id.clone(), Session { model: model.clone(), effort: None, messages: Vec::new(), cancel: None });
+                self.reply(id, json!({ "sessionId": new_id, "configOptions": self.options(&model, None) }));
             }
             "session/load" | "session/resume" => match self.restore(&session_id) {
                 Some((model, messages)) => {
@@ -183,8 +180,8 @@ impl Agent {
                             self.update(&session_id, json!({ "sessionUpdate": kind, "content": { "type": "text", "text": message.content } }));
                         }
                     }
-                    self.sessions.lock().unwrap().insert(session_id.clone(), Session { model: model.clone(), think: false, messages, cancel: None });
-                    self.reply(id, json!({ "sessionId": session_id, "configOptions": self.options(&model, false) }));
+                    self.sessions.lock().unwrap().insert(session_id.clone(), Session { model: model.clone(), effort: None, messages, cancel: None });
+                    self.reply(id, json!({ "sessionId": session_id, "configOptions": self.options(&model, None) }));
                 }
                 None => self.fail(id, -32602, &format!("no conversation {session_id}")),
             },
@@ -194,15 +191,15 @@ impl Agent {
                     Some((model, messages)) => {
                         let copy = uuid::Uuid::new_v4().to_string();
                         self.store(&copy, &model, &messages);
-                        self.sessions.lock().unwrap().insert(copy.clone(), Session { model: model.clone(), think: false, messages, cancel: None });
-                        self.reply(id, json!({ "sessionId": copy, "configOptions": self.options(&model, false) }));
+                        self.sessions.lock().unwrap().insert(copy.clone(), Session { model: model.clone(), effort: None, messages, cancel: None });
+                        self.reply(id, json!({ "sessionId": copy, "configOptions": self.options(&model, None) }));
                     }
                     None => self.fail(id, -32602, &format!("no conversation {session_id}")),
                 }
             }
             "session/set_config_option" => {
                 // The desktop also sets mode on every agent; a chat has
-                // none, so it is accepted and ignored. Effort is Think.
+                // none, so it is accepted and ignored.
                 let option = params.get("configId").and_then(Value::as_str).unwrap_or_default();
                 let value = params.get("value").and_then(Value::as_str).unwrap_or_default().to_string();
                 let model = {
@@ -210,22 +207,23 @@ impl Agent {
                     match sessions.get_mut(&session_id) {
                         Some(session) => {
                             if option == "effort" {
-                                session.think = value == "on";
+                                session.effort = (value != "default").then(|| value.clone());
                             }
                             if option == "model" && !value.is_empty() {
                                 session.model = value;
+                                session.effort = None;
                             }
-                            Some((session.model.clone(), session.think, session.messages.clone()))
+                            Some((session.model.clone(), session.effort.clone(), session.messages.clone()))
                         }
                         None => None,
                     }
                 };
                 match model {
-                    Some((model, think, messages)) => {
+                    Some((model, effort, messages)) => {
                         if option == "model" {
                             self.store(&session_id, &model, &messages);
                         }
-                        self.reply(id, json!({ "configOptions": self.options(&model, think) }));
+                        self.reply(id, json!({ "configOptions": self.options(&model, effort.as_deref()) }));
                     }
                     None => self.fail(id, -32602, &format!("no conversation {session_id}")),
                 }
@@ -247,7 +245,7 @@ impl Agent {
         let session_id = params.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
         let message = user_message(params.get("prompt"));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (model, think, history) = {
+        let (model, effort, history) = {
             let mut sessions = self.sessions.lock().unwrap();
             let Some(session) = sessions.get_mut(&session_id) else {
                 drop(sessions);
@@ -259,7 +257,7 @@ impl Agent {
             }
             session.messages.push(message);
             session.cancel = Some(Arc::clone(&cancel));
-            (session.model.clone(), session.think, session.messages.clone())
+            (session.model.clone(), session.effort.clone(), session.messages.clone())
         };
         if model.is_empty() {
             self.finish(&session_id, None);
@@ -267,9 +265,9 @@ impl Agent {
         }
         self.store(&session_id, &model, &history);
         let mut text = String::new();
-        let think = self.backend.thinks(&model).then_some(think);
+        let thinking = self.backend.thinking(&model);
         let mut opened = std::collections::HashSet::new();
-        let ended = self.backend.chat(&model, &history, self.config.window, think, &cancel, &mut |chunk| match chunk {
+        let ended = self.backend.chat(&model, &history, self.config.window, thinking.select(effort.as_deref()), &cancel, &mut |chunk| match chunk {
             ChatChunk::Thinking(thought) => self.update(&session_id, json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": thought } })),
             ChatChunk::Text(piece) => {
                 text.push_str(&piece);
@@ -291,7 +289,13 @@ impl Agent {
         let reply = (!text.is_empty()).then(|| ChatMessage { role: "assistant".into(), content: text, images: Vec::new() });
         self.finish(&session_id, reply);
         match ended {
-            Ok(ChatEnd::Done(usage)) => self.reply(id, json!({ "stopReason": "end_turn", "usage": { "inputTokens": usage.input_tokens, "outputTokens": usage.output_tokens, "totalTokens": usage.input_tokens + usage.output_tokens } })),
+            Ok(ChatEnd::Done(usage)) => {
+                let total = usage.input_tokens.saturating_add(usage.output_tokens);
+                if total > 0 {
+                    self.update(&session_id, json!({ "sessionUpdate": "usage_update", "used": total, "size": usage.context_length.or(self.config.window) }));
+                }
+                self.reply(id, json!({ "stopReason": "end_turn", "usage": { "inputTokens": usage.input_tokens, "outputTokens": usage.output_tokens, "totalTokens": total } }));
+            }
             Ok(ChatEnd::Cancelled) => self.reply(id, json!({ "stopReason": "cancelled" })),
             Err(error) => self.fail(id, -32603, &error),
         }
@@ -314,7 +318,7 @@ impl Agent {
         }
     }
 
-    fn options(&self, current: &str, think: bool) -> Value {
+    fn options(&self, current: &str, effort: Option<&str>) -> Value {
         let mut models = self.backend.models();
         if !current.is_empty() && !models.iter().any(|model| model == current) {
             models.insert(0, current.to_string());
@@ -327,17 +331,8 @@ impl Agent {
             "currentValue": current,
             "options": models.iter().map(|model| json!({ "value": model, "name": self.backend.display_name(model) })).collect::<Vec<_>>()
         })];
-        // Thinking shows as the effort control, so the composer's own switch
-        // turns it on and off.
-        if !current.is_empty() && self.backend.thinks(current) {
-            options.push(json!({
-                "id": "effort",
-                "name": "Think",
-                "category": "thought_level",
-                "type": "select",
-                "currentValue": if think { "on" } else { "off" },
-                "options": [{ "value": "off", "name": "Think off" }, { "value": "on", "name": "Think on" }]
-            }));
+        if !current.is_empty() && let Some(option) = self.backend.thinking(current).config_option(effort) {
+            options.push(option);
         }
         Value::Array(options)
     }
@@ -423,12 +418,16 @@ mod tests {
             vec!["qwen3:8b".into(), "llama3.1:8b".into()]
         }
 
-        fn thinks(&self, model: &str) -> bool {
-            model == "qwen3:8b"
+        fn thinking(&self, model: &str) -> Thinking {
+            if model == "qwen3:8b" {
+                Thinking { levels: vec!["off".into(), "on".into()], default: Some("off".into()) }
+            } else {
+                Thinking::default()
+            }
         }
 
-        fn chat(&self, model: &str, messages: &[ChatMessage], _: Option<u64>, think: Option<bool>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
-            if think == Some(false) {
+        fn chat(&self, model: &str, messages: &[ChatMessage], _: Option<u64>, effort: Option<&str>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
+            if effort == Some("off") {
                 on_chunk(ChatChunk::Text(String::new()));
             }
             if model == "down" {
@@ -541,10 +540,7 @@ mod tests {
         fn models(&self) -> Vec<String> {
             vec!["painter".into()]
         }
-        fn thinks(&self, _: &str) -> bool {
-            false
-        }
-        fn chat(&self, _: &str, _: &[ChatMessage], _: Option<u64>, _: Option<bool>, _: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
+        fn chat(&self, _: &str, _: &[ChatMessage], _: Option<u64>, _: Option<&str>, _: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
             let tool = |status, text: Option<&str>, step: u32| ChatChunk::Tool(super::super::ollama::ToolUpdate { id: "picture-1".into(), title: "Making a picture".into(), status, text: text.map(str::to_string), meta: Some(json!({ "thingmaker/imageProgress": { "step": step, "steps": 4 } })) });
             on_chunk(tool("in_progress", None, 0));
             on_chunk(tool("in_progress", Some("Step 2 of 4"), 2));

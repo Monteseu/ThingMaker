@@ -12,6 +12,7 @@
 
 #[cfg(windows)]
 pub mod appcontainer;
+pub(crate) mod anthropic;
 pub mod chat_agent;
 pub mod images;
 pub mod images_mcp;
@@ -252,36 +253,48 @@ fn chat_file(home: &Path, session_id: &str) -> Option<PathBuf> {
     uuid::Uuid::parse_str(session_id).ok().map(|_| LocalTarget::chat_dir(home).join(format!("{session_id}.jsonl")))
 }
 
+/// The levels that the selected agent can send to Ollama.
+pub fn thinking_for(model: &ollama::LocalModel, harness: Option<AgentHarness>) -> ollama::Thinking {
+    let mut thinking = model.thinking.clone();
+    let prefer_off = matches!(harness, None | Some(AgentHarness::Claude));
+    if prefer_off {
+        thinking.default = thinking.levels.iter().find(|level| *level == "off").or_else(|| thinking.levels.first()).cloned();
+    } else if thinking.default.as_ref().is_none_or(|level| !thinking.levels.contains(level)) {
+        thinking.default = thinking.levels.first().cloned();
+    }
+    thinking
+}
+
 /// The models a picker offers: every installed model as a chat, and the
-/// ones that use tools as an agent too. A model that thinks gets Think
-/// (off/on) as its effort, in a chat.
+/// ones that use tools as an agent too.
 pub fn catalog(models: &[ollama::LocalModel], claude: bool, codex: bool) -> Vec<crate::agents::auth::ProviderModel> {
     let mut out = Vec::new();
     for model in models {
         let size = if model.size_bytes > 0 { format!(" · {:.1} GB", model.size_bytes as f64 / 1e9) } else { String::new() };
         let context = model.context_length.map(|tokens| format!(" · {}k context", tokens / 1024)).unwrap_or_default();
         let facts = format!("{}{}{size}{context}", model.parameter_size, if model.quantization.is_empty() { String::new() } else { format!(" · {}", model.quantization) });
-        let thinks = model.capabilities.iter().any(|capability| capability == "thinking");
+        let thinking = thinking_for(model, None);
         out.push(crate::agents::auth::ProviderModel {
             id: model_id(LocalKind::Chat, &model.name),
             name: model.name.clone(),
             description: Some(format!("Chat · {facts}")),
             needs_credits: false,
-            efforts: if thinks { vec!["off".into(), "on".into()] } else { Vec::new() },
-            default_effort: thinks.then(|| "off".into()),
+            efforts: thinking.levels,
+            default_effort: thinking.default,
             input_image: model.sees_images(),
             is_default: false,
         });
         if model.uses_tools() {
-            for (prefix, harness, available) in [(AGENT_PREFIX, "Claude Code", claude), ("@agent/@codex/", "Codex", codex), ("@agent/@opencode/", "OpenCode", true)] {
+            for (prefix, name, harness, available) in [(AGENT_PREFIX, "Claude Code", AgentHarness::Claude, claude), ("@agent/@codex/", "Codex", AgentHarness::Codex, codex), ("@agent/@opencode/", "OpenCode", AgentHarness::Opencode, true)] {
                 if !available { continue }
+                let thinking = thinking_for(model, Some(harness));
                 out.push(crate::agents::auth::ProviderModel {
                     id: format!("{prefix}{}", model.name),
-                    name: format!("{} · {harness}", model.name),
+                    name: format!("{} · {name}", model.name),
                     description: Some(format!("Agent · {facts}")),
                     needs_credits: false,
-                    efforts: Vec::new(),
-                    default_effort: None,
+                    efforts: thinking.levels,
+                    default_effort: thinking.default,
                     input_image: model.sees_images(),
                     is_default: false,
                 });
@@ -397,13 +410,18 @@ mod tests {
 
     #[test]
     fn every_model_can_chat_and_only_those_with_tools_are_agents() {
-        let model = |name: &str, capabilities: &[&str]| ollama::LocalModel { name: name.into(), family: String::new(), parameter_size: "8B".into(), quantization: "Q4_K_M".into(), size_bytes: 5_200_000_000, context_length: Some(40960), capabilities: capabilities.iter().map(|c| c.to_string()).collect(), kv_bytes_per_token: 147_456 };
-        let list = catalog(&[model("gemma3:4b", &["completion", "vision"]), model("qwen3:8b", &["completion", "tools", "thinking"])], true, true);
+        let model = |name: &str, capabilities: &[&str], thinking| ollama::LocalModel { name: name.into(), family: String::new(), parameter_size: "8B".into(), quantization: "Q4_K_M".into(), size_bytes: 5_200_000_000, context_length: Some(40960), capabilities: capabilities.iter().map(|c| c.to_string()).collect(), kv_bytes_per_token: 147_456, thinking };
+        let thinking = ollama::Thinking { levels: vec!["off".into(), "low".into(), "high".into()], default: Some("high".into()) };
+        let list = catalog(&[model("gemma3:4b", &["completion", "vision"], Default::default()), model("qwen3:8b", &["completion", "tools", "thinking"], thinking)], true, true);
         let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["@chat/gemma3:4b", "@chat/qwen3:8b", "@agent/qwen3:8b", "@agent/@codex/qwen3:8b", "@agent/@opencode/qwen3:8b"]);
         assert!(list[0].input_image);
-        assert_eq!(list[1].efforts, ["off", "on"], "a model that thinks gets Think in a chat");
-        assert!(list[2].efforts.is_empty());
+        assert!(list[0].efforts.is_empty());
+        for entry in &list[1..] {
+            assert_eq!(entry.efforts, ["off", "low", "high"]);
+        }
+        assert_eq!(list[2].default_effort.as_deref(), Some("off"));
+        assert_eq!(list[3].default_effort.as_deref(), Some("high"));
         assert_eq!(list[1].description.as_deref(), Some("Chat · 8B · Q4_K_M · 5.2 GB · 40k context"));
     }
 }

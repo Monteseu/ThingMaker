@@ -2937,11 +2937,12 @@ export const useStore = create<State>((set, get) => ({
       }
     }
     try {
+      const modelOverride = chosen === "local" && launch?.model && launch.model !== defaults[chosen]?.model;
       const opened = await api.sessionOpen({
         workspaceId,
         mode,
         provider: chosen,
-        ...launchDefaults(defaults, chosen),
+        ...(modelOverride ? {} : launchDefaults(defaults, chosen)),
         ...(launch?.model ? { model: launch.model } : {}),
         ...(launch?.reasoningEffort ? { reasoningEffort: launch.reasoningEffort } : {}),
         ...(launch?.localAccess ? { localAccess: launch.localAccess } : {}),

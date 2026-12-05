@@ -617,6 +617,8 @@ export const session: Record<string, string> = {
   "What the agent wrote in its last reply, thinking included": "Lo que escribió el agente en su última respuesta, razonamiento incluido",
   "Context: {percent}% used": "Contexto: {percent}% usado",
   "Context: {used} of {size} ({percent}%)": "Contexto: {used} de {size} ({percent}%)",
+  "Last turn context": "Contexto del último turno",
+  "Last turn context: {used} of {size} tokens ({percent}%)": "Contexto del último turno: {used} de {size} tokens ({percent}%)",
   "{percent}% used": "{percent}% usado",
   "Free space": "Espacio libre",
   "Several providers cross-review a change": "Varios proveedores revisan un cambio entre ellos",

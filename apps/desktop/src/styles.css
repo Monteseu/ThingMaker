@@ -1271,6 +1271,12 @@ body.resizing-sidebar * {
   flex-wrap: wrap;
 }
 
+.home-start-effort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .home-start-send {
   margin-left: auto;
 }

@@ -69,6 +69,7 @@ const EFFORT_LABELS = (): Record<string, string> => ({
   max: t("Max"),
   none: t("Off"),
   off: t("Off"),
+  on: t("On"),
 });
 const effortLabel = (effort: string) => EFFORT_LABELS()[effort] ?? effort;
 

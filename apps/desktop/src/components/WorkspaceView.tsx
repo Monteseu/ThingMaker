@@ -20,11 +20,12 @@ import { t } from "../i18n";
 import { LocalAccessPicker } from "./LocalBadge";
 import { MemberResources } from "./MemberResources";
 import type { LocalAccess, MemberResourceSelection } from "@thingmaker/contracts";
-import { localKindLabel } from "../localModels";
+import { localEffortLabel, localKindLabel } from "../localModels";
 import { TemporaryChatButton, TemporaryChatNote } from "./TemporaryChat";
 import type { AttachmentSnapshot } from "@thingmaker/contracts";
 import { AttachmentChips } from "./AttachmentChips";
 import { useFileDrop } from "../fileDrop";
+import { Select } from "./settings/controls";
 
 const EMPTY_ATTACHMENTS: AttachmentSnapshot[] = [];
 
@@ -228,6 +229,7 @@ export function StartBox({
   const [text, setText] = useState("");
   const [provider, setProvider] = useState<Provider | null>(null);
   const [model, setModel] = useState<string | null>(null);
+  const [effortOverride, setEffortOverride] = useState<{ model: string; value: string }>();
   const projectPreset = useStore((s) => quick ? undefined : projectTeamPreset(s, workspaceId));
   const [presetChoice, setPresetChoice] = useState<TeamPreset | null>();
   const defaultPreset = initialPreset === undefined ? projectPreset ?? null : initialPreset;
@@ -251,6 +253,21 @@ export function StartBox({
   const receiveAttachments = useCallback((files: AttachmentSnapshot[]) => addAttachments(attachmentKey, files), [attachmentKey, addAttachments]);
   const fileDrop = useFileDrop(receiveAttachments, trusted);
   const localModels = useStore((s) => s.providerModels.local);
+  const loadProviderModels = useStore((s) => s.loadProviderModels);
+  const leadProvider = preset?.orchestrator.provider ?? chosen;
+  const leadModel = preset ? preset.orchestrator.model ?? defaults[leadProvider]?.model : selectedModel;
+  const effortModel = leadProvider === "local"
+    ? (leadModel ? localModels?.find((entry) => entry.id === leadModel) : localModels?.find((entry) => entry.isDefault))
+    : undefined;
+  const levels = effortModel?.efforts ?? [];
+  const individualEffort = effortModel && effortOverride?.model === effortModel.id &&
+    (effortOverride.value === "default" || levels.includes(effortOverride.value)) ? effortOverride.value : undefined;
+  const inheritedEffort = preset?.orchestrator.effort ??
+    (effortModel?.id === defaults.local?.model || !leadModel ? defaults.local?.reasoningEffort : undefined);
+  const effort = individualEffort ?? (inheritedEffort && levels.includes(inheritedEffort) ? inheritedEffort : "default");
+  useEffect(() => {
+    if (leadProvider === "local") void loadProviderModels("local");
+  }, [leadProvider, loadProviderModels]);
   // A local image model needs no Ollama: a session on one can start without it.
   const ready = (candidate: Provider) =>
     !!providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && isLocalImageModel(selectedModel) && !!localModels?.some((entry) => entry.id === selectedModel));
@@ -266,12 +283,14 @@ export function StartBox({
     const message = text.trim() ? text : undefined;
     const access = showAccess && localAccess === "user" ? "user" : undefined;
     if (preset) {
-      if (access) void openSessionWithPreset(workspaceId, preset, message, attachments.length ? attachments : undefined, access);
-      else if (attachments.length) void openSessionWithPreset(workspaceId, preset, message, attachments);
-      else void openSessionWithPreset(workspaceId, preset, message);
-    } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(access ? { localAccess: access } : {}), ...((localAgent || cloudAgent) && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
+      const selected = individualEffort ? { ...preset, orchestrator: { ...preset.orchestrator, effort: individualEffort } } : preset;
+      if (access) void openSessionWithPreset(workspaceId, selected, message, attachments.length ? attachments : undefined, access);
+      else if (attachments.length) void openSessionWithPreset(workspaceId, selected, message, attachments);
+      else void openSessionWithPreset(workspaceId, selected, message);
+    } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(individualEffort ? { reasoningEffort: individualEffort } : {}), ...(message ? { message } : {}), ...(access ? { localAccess: access } : {}), ...((localAgent || cloudAgent) && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
     for (const file of attachments) removeAttachment(attachmentKey, file.id);
     setLocalAccess("sandbox");
+    setEffortOverride(undefined);
     setText("");
     onStarted?.();
   };
@@ -317,13 +336,28 @@ export function StartBox({
             model={model ?? defaults[chosen]?.model ?? (chosen === "claude" ? "opus" : null)}
             onPick={(nextProvider, nextModel) => {
               setLocalAccess("sandbox");
+              setEffortOverride(undefined);
               setProvider(nextProvider);
               setModel(nextModel);
             }}
             provider={chosen}
           />
         )}
-        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={(next) => { setLocalAccess("sandbox"); setPresetChoice(next); }} preset={preset} presets={presets} />}
+        {effortModel && levels.length > 0 && (
+          <span className="home-start-effort">
+            <span className="small muted">{t("Effort")}</span>
+            <Select
+              choices={[
+                { value: "default", label: effortModel.defaultEffort ? t("Default ({effort})", { effort: localEffortLabel(effortModel.defaultEffort) }) : t("Default") },
+                ...levels.map((level) => ({ value: level, label: localEffortLabel(level) })),
+              ]}
+              label={t("Reasoning effort")}
+              onChange={(value) => setEffortOverride({ model: effortModel.id, value })}
+              value={effort}
+            />
+          </span>
+        )}
+        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={(next) => { setLocalAccess("sandbox"); setEffortOverride(undefined); setPresetChoice(next); }} preset={preset} presets={presets} />}
         {quick && <TemporaryChatButton workspaceId={workspaceId} />}
         {voice.mic}
         <button aria-label={t("Start session")} className="send-button send-round home-start-send" disabled={!canStart} onClick={start} title={t("Start session")} type="button">

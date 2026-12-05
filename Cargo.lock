@@ -5571,6 +5571,7 @@ dependencies = [
 name = "thingmaker-supervisor"
 version = "2.4.1"
 dependencies = [
+ "axum",
  "blake3",
  "dunce",
  "ignore",

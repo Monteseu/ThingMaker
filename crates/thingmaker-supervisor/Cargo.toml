@@ -38,7 +38,8 @@ toml_edit = "=0.25.13"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 lopdf = { version = "=0.47.0", default-features = false }
 roxmltree = "=0.21.2"
-reqwest = { version = "=0.13.4", features = ["blocking", "json"] }
+reqwest = { version = "=0.13.4", features = ["blocking", "json", "stream"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 regex = "=1.13.1"
 serde_yaml_ng = "=0.10.0"
 tempfile = { workspace = true }
