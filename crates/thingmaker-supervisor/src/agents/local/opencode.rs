@@ -106,11 +106,18 @@ pub fn environment(local: &LocalTarget, options: &ClaudeLaunchOptions) -> Vec<(S
             servers.insert(name.to_owned(), value);
         }
     }
+    let mut model_config = json!({"name": local.model, "limit": {"context": local.window, "output": local.window / 4}});
+    if let Some(default) = options.local_thinking.default.as_deref() {
+        model_config["options"] = json!({ "reasoningEffort": ollama::Thinking::openai(default) });
+        model_config["variants"] = Value::Object(options.local_thinking.levels.iter().map(|value| {
+            (value.clone(), json!({ "reasoningEffort": ollama::Thinking::openai(value) }))
+        }).collect());
+    }
     let config = json!({
         "enabled_providers":["ollama"],"model":model,"small_model":model,
         "provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama",
             "options":{"baseURL":format!("{}/v1",ollama::address().trim_end_matches('/'))},
-            "models":{(local.served.clone()):{"name":local.model,"limit":{"context":local.window,"output":local.window/4}}}}},
+            "models":{(local.served.clone()):model_config}}},
         "mcp":servers,"permission":permission,"share":"disabled","autoupdate":false,
         "default_agent":if readonly {"plan"} else {"build"},
         "agent":{"build":{"prompt":prompt},"plan":{"prompt":prompt}}

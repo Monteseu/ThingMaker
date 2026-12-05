@@ -272,6 +272,12 @@ impl AgentLaunch {
                         env.retain(|(key, _)| key != "CLAUDE_CODE_SIMPLE");
                         env.push(("CLAUDE_CODE_SIMPLE".into(), "0".into()));
                     }
+                    if local.kind.is_agent() && let Some(level) = options.effort.as_deref().filter(|level| *level != "off") {
+                        let capabilities = if level == "on" { "thinking" } else { "thinking,adaptive_thinking" };
+                        for tier in ["OPUS", "SONNET", "HAIKU"] {
+                            env.push((format!("ANTHROPIC_DEFAULT_{tier}_MODEL_SUPPORTED_CAPABILITIES"), capabilities.into()));
+                        }
+                    }
                     env
                 },
                 None => {

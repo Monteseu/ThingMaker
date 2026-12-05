@@ -9,7 +9,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { UsageCall } from "@thingmaker/contracts";
 import { useStore } from "../store";
 import { api } from "../ipc";
-import { t } from "../i18n";
+import { language, t } from "../i18n";
 
 /** 958, 33k, 224.1k, 1M: the figures Claude Code's own /context uses. */
 export function compactTokens(n: number): string {
@@ -82,6 +82,7 @@ export function ContextRing({ sessionId }: { sessionId: string }) {
 
   const used = usage?.used ?? null;
   const size = usage?.size ?? null;
+  const local = provider === "local";
 
   useEffect(() => {
     if (!open) return;
@@ -113,16 +114,22 @@ export function ContextRing({ sessionId }: { sessionId: string }) {
     };
   }, [open, workspaceId, agentSessionId, provider, used]);
 
-  const parts = useMemo(() => (calls && used ? splitLastCall(calls, used) : null), [calls, used]);
+  const parts = useMemo(() => (!local && calls && used ? splitLastCall(calls, used) : null), [local, calls, used]);
 
-  // Local Models count only the prompt Ollama did not have cached, so their
-  // figure is not the window's fill; and with no size there is no ring.
-  if (provider === "local" || used === null || !size || size <= 0) return null;
+  if (used === null || !size || size <= 0) return null;
   const fraction = Math.min(1, used / size);
-  const percent = Math.round(fraction * 100);
+  const ratio = (local ? used / size : fraction) * 100;
+  const percent = local && ratio > 0 && ratio < 1
+    ? ratio.toLocaleString(language(), { maximumSignificantDigits: 1 })
+    : Math.round(ratio);
   const level = fraction >= 0.9 ? "full" : fraction >= 0.75 ? "high" : "ok";
   const free = Math.max(0, size - used);
   const share = (tokens: number) => `${((tokens / size) * 100).toFixed(1)}%`;
+  const formatTokens = local ? (tokens: number) => tokens.toLocaleString(language()) : compactTokens;
+  const tooltipValues = { used: formatTokens(used), size: formatTokens(size), percent };
+  const tooltip = local
+    ? t("Last turn context: {used} of {size} tokens ({percent}%)", tooltipValues)
+    : t("Context: {used} of {size} ({percent}%)", tooltipValues);
   const rows = [...(parts ?? [{ key: "used" as const, tokens: used }]), { key: "free" as const, tokens: free }];
 
   return (
@@ -130,27 +137,27 @@ export function ContextRing({ sessionId }: { sessionId: string }) {
       <button
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label={t("Context: {percent}% used", { percent })}
+        aria-label={local ? tooltip : t("Context: {percent}% used", { percent })}
         className="context-ring"
         onClick={() => setOpen(!open)}
-        title={t("Context: {used} of {size} ({percent}%)", { used: compactTokens(used), size: compactTokens(size), percent })}
+        title={tooltip}
         type="button"
       >
         <Ring fraction={fraction} level={level} />
       </button>
       {open && (
-        <span aria-label={t("Context")} className="model-menu context-panel" role="dialog">
+        <span aria-label={local ? t("Last turn context") : t("Context")} className="model-menu context-panel" role="dialog">
           <span className="context-head">
             <strong>{t("{percent}% used", { percent })}</strong>
             <span className="muted">
-              {compactTokens(used)} / {compactTokens(size)}
+              {formatTokens(used)} / {formatTokens(size)}
             </span>
           </span>
           <span aria-hidden="true" className="context-bar">
             {rows
               .filter((row) => row.key !== "free")
               .map((row) => (
-                <span className={`context-seg context-seg-${row.key}`} key={row.key} style={{ width: `${(row.tokens / size) * 100}%` }} />
+                <span className={`context-seg context-seg-${row.key}`} key={row.key} style={{ width: `${Math.min(1, row.tokens / size) * 100}%` }} />
               ))}
           </span>
           <span className="context-rows">
@@ -158,7 +165,7 @@ export function ContextRing({ sessionId }: { sessionId: string }) {
               <span className="context-row" key={row.key} title={row.key === "free" ? undefined : row.key === "used" ? undefined : PART_TITLES[row.key]()}>
                 <span className={`context-swatch context-seg-${row.key}`} />
                 <span className="context-row-name">{row.key === "free" ? t("Free space") : row.key === "used" ? t("Used") : PART_LABELS[row.key]()}</span>
-                <span className="context-row-tokens">{compactTokens(row.tokens)}</span>
+                <span className="context-row-tokens">{formatTokens(row.tokens)}</span>
                 <span className="context-row-share">{share(row.tokens)}</span>
               </span>
             ))}

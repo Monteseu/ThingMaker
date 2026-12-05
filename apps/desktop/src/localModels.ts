@@ -30,6 +30,20 @@ export function localKindLabel(kind: LocalKind): string {
   }
 }
 
+export function localEffortLabel(level: string): string {
+  switch (level) {
+    case "off": return t("Off");
+    case "on": return t("On");
+    case "minimal": return t("Minimal");
+    case "low": return t("Low");
+    case "medium": return t("Medium");
+    case "high": return t("High");
+    case "xhigh": return t("Extra high");
+    case "max": return t("Max");
+    default: return level;
+  }
+}
+
 export function localKindNote(kind: LocalKind): string {
   switch (kind) {
     case "chat":

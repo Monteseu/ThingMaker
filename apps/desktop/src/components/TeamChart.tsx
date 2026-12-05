@@ -12,7 +12,7 @@ import { useStore } from "../store";
 import { MemberResources } from "./MemberResources";
 import { workerFromPreset, type HelperPreset } from "../team";
 import { ROLE_IDS, localArtistWorker, localImageModel, modelName, onModel, roleEffort, roleOf, roleWorker, suggestModel, usableProviders, withRole, type Catalogs, type RoleId } from "../teamRoles";
-import { localFacts, localKindLabel, localKindNote } from "../localModels";
+import { isLocalModelId, localEffortLabel, localFacts, localKindLabel, localKindNote } from "../localModels";
 import { ProviderLogo } from "./ProviderLogo";
 import { IconAgents, IconBolt, IconCode, IconDoc, IconExport, IconEyeCheck, IconPalette, IconPlus, IconSearch, IconX } from "./icons";
 import { CatalogExport } from "./CatalogExport";
@@ -111,7 +111,7 @@ function EffortBar({ model, effort }: { model: ProviderModel | undefined; effort
       {efforts.map((level, at) => (
         <i className={at <= index ? "on" : ""} key={level} />
       ))}
-      <em>{effort ?? t("default")}</em>
+      <em>{effort ? (isLocalModelId(model?.id) ? localEffortLabel(effort) : effort) : t("default")}</em>
     </span>
   );
 }
@@ -127,7 +127,7 @@ function EffortSwitch({ model, value, onChange }: { model: ProviderModel | undef
       </button>
       {efforts.map((effort) => (
         <button aria-pressed={value === effort} className={value === effort ? "on" : ""} key={effort} onClick={() => onChange(effort)} type="button">
-          {effort}
+          {isLocalModelId(model.id) ? localEffortLabel(effort) : effort}
         </button>
       ))}
     </div>

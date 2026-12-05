@@ -190,7 +190,14 @@ impl CodexBridge {
                     let mut state = inner.state();
                     match id {
                         "model" => state.model = value,
-                        "effort" => state.effort = value.filter(|effort| effort != "default"),
+                        "effort" => {
+                            if inner.launch.local && let Some(level) = value.as_deref()
+                                && level != "default" && !inner.launch.local_thinking.levels.iter().any(|offered| offered == level)
+                            {
+                                return Err(remote(jsonrpc::INVALID_PARAMS, "This Ollama model does not offer that reasoning effort"));
+                            }
+                            state.effort = value.filter(|effort| effort != "default");
+                        }
                         "mode" => {
                             state.stance = match value.as_deref() {
                                 Some(mode) if mode == inner.launch.execution_mode(PermissionStance::AcceptEdits) => PermissionStance::AcceptEdits,
@@ -216,8 +223,13 @@ impl CodexBridge {
                 if let Some(model) = model {
                     turn["model"] = Value::String(model);
                 }
+                let effort = if inner.launch.local {
+                    inner.launch.local_thinking.select(effort.as_deref()).map(crate::agents::local::ollama::Thinking::openai)
+                } else {
+                    effort.as_deref()
+                };
                 if let Some(effort) = effort {
-                    turn["effort"] = Value::String(effort);
+                    turn["effort"] = json!(effort);
                 }
                 match inner.codex.request_observed("turn/start", turn, TURN_START_TIMEOUT, written).await {
                     Ok(result) => {
@@ -385,12 +397,17 @@ impl CodexBridge {
             .effort
             .clone()
             .or_else(|| current.and_then(|model| model.get("defaultReasoningEffort")).and_then(Value::as_str).map(str::to_string));
-        json!([
-            { "id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": self.inner.launch.execution_mode(state.stance),
-              "options": [ { "value": self.inner.launch.execution_mode(PermissionStance::AcceptEdits), "name": if self.inner.launch.execution_mode(PermissionStance::AcceptEdits) == "danger-full-access" { "User permissions" } else { "Edit the workspace" } }, { "value": "read-only", "name": "Read only" } ] },
-            { "id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": current_effort, "options": efforts },
-            { "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current_model, "options": model_options }
-        ])
+        let mut options = vec![
+            json!({ "id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": self.inner.launch.execution_mode(state.stance),
+              "options": [ { "value": self.inner.launch.execution_mode(PermissionStance::AcceptEdits), "name": if self.inner.launch.execution_mode(PermissionStance::AcceptEdits) == "danger-full-access" { "User permissions" } else { "Edit the workspace" } }, { "value": "read-only", "name": "Read only" } ] }),
+            json!({ "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current_model, "options": model_options })
+        ];
+        if self.inner.launch.local {
+            options.extend(self.inner.launch.local_thinking.config_option(state.effort.as_deref()));
+        } else {
+            options.insert(1, json!({ "id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": current_effort, "options": efforts }));
+        }
+        Value::Array(options)
     }
 
     pub async fn notify(&self, method: &str, _params: Value) -> Result<(), TransportError> {

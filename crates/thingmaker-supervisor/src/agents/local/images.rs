@@ -1193,15 +1193,11 @@ impl ChatBackend for ImageBackend {
         self.home.installed().into_iter().map(|model| model.id.to_string()).collect()
     }
 
-    fn thinks(&self, _: &str) -> bool {
-        false
-    }
-
     fn display_name(&self, model: &str) -> String {
         self::model(model).map(|model| model.name.to_string()).unwrap_or_else(|| model.to_string())
     }
 
-    fn chat(&self, model: &str, messages: &[ChatMessage], _: Option<u64>, _: Option<bool>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
+    fn chat(&self, model: &str, messages: &[ChatMessage], _: Option<u64>, _: Option<&str>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
         let spec = self::model(model).ok_or_else(|| format!("{model} is not an image model ThingMaker knows"))?;
         let message = messages.iter().rev().find(|message| message.role == "user").ok_or("Describe the picture to make.")?;
         let mut request = parse_request(&message.content)?;

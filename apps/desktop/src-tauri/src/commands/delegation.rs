@@ -293,6 +293,7 @@ impl WorkerLauncher for HostLauncher {
                 None => None,
             };
             let program = super::session::program_of(&target, &launch);
+            let effort = launch.deferred_effort().map(str::to_owned);
             let mut config = SessionActorConfig::new(target, launch);
             config.account_id = Some(account.clone());
             config.builtin_web = builtin_web;
@@ -330,7 +331,7 @@ impl WorkerLauncher for HostLauncher {
                 state.with_storage(|s| s.setting_set(thingmaker_supervisor::storage::workspaces::SESSION_ACCOUNT, &row.id, &account)).map_err(storage_error)?;
             }
             if spec.slot.provider == Provider::Local && let Some(model) = &spec.slot.model {
-                let setup = super::session::LocalSessionSetup { local_access: Default::default(), model: model.clone(), resources: spec.slot.resources.clone() };
+                let setup = super::session::LocalSessionSetup { local_access: Default::default(), model: model.clone(), resources: spec.slot.resources.clone(), effort };
                 state.with_storage(|s| s.setting_set("localSessionSetup", &row.id, &setup)).map_err(storage_error)?;
             }
             let parent_agent_id = state.agent_session_id(&spec.orchestrator);

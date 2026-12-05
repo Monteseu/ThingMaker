@@ -42,7 +42,7 @@ use crate::{
         capabilities::{self, CapabilitySnapshot},
         errors,
         launch::{self, LaunchTarget},
-        updates::{AvailableCommand, ContentBlock, MessageUpdate, SessionUpdate, ToolPatch, cap_chars, decode_update},
+        updates::{AvailableCommand, ContentBlock, MessageUpdate, SessionUpdate, ToolPatch, UsageUpdate, cap_chars, decode_update},
     },
     agents::{AgentLaunch, Provider, claude, codex},
     error::{DesktopError, ErrorCode},
@@ -437,7 +437,7 @@ impl SessionActor {
         if let Some((name, value)) = task_list_switch(&launch) {
             environment = environment.with_set(name, value);
         }
-        let spec = launch::launch_spec(&config.target, launch.arguments(), launch.root(), &environment, std::env::vars());
+        let mut spec = launch::launch_spec(&config.target, launch.arguments(), launch.root(), &environment, std::env::vars());
         let local_model = match &launch {
             // An image model is not Ollama's: there is nothing to release.
             AgentLaunch::Claude(options) => options.local.as_ref().and_then(|local| {
@@ -451,6 +451,17 @@ impl SessionActor {
             }),
             AgentLaunch::Codex(options) if options.local => options.model.clone().map(|model| (crate::agents::local::ollama::address(), model)),
             _ => None,
+        };
+        let thinking_relay = if let AgentLaunch::Claude(options) = &launch
+            && options.local.as_ref().is_some_and(|local| local.kind.is_agent()) && !options.opencode
+            && let Some(effort) = options.effort.as_deref()
+            && let Some((address, _)) = &local_model
+        {
+            let relay = crate::agents::local::anthropic::ThinkingRelay::start(address, effort).await.map_err(DesktopError::io)?;
+            spec.env.insert("ANTHROPIC_BASE_URL".into(), relay.address.clone());
+            Some(relay)
+        } else {
+            None
         };
         let generation = config.attachment_generation;
         let (transport, incoming) = Connection::spawn(&launch, spec, generation)
@@ -488,6 +499,8 @@ impl SessionActor {
             pending_steers: BTreeSet::new(),
             open_tools: BTreeSet::new(),
             submitted_prompts: BTreeMap::new(),
+            local_turn_usage: None,
+            _thinking_relay: thinking_relay,
             echo: None,
             steer_echoes: BTreeMap::new(),
             steer_blocks: BTreeMap::new(),
@@ -698,6 +711,9 @@ struct ActorState {
     /// Prompts submitted and not yet written, by request id: what the
     /// transcript shows as the user's message once the agent has it.
     submitted_prompts: BTreeMap<String, Vec<Value>>,
+    /// The last model call's window reading for the submitted Ollama prompt.
+    local_turn_usage: Option<LocalTurnUsage>,
+    _thinking_relay: Option<crate::agents::local::anthropic::ThinkingRelay>,
     /// The agent's own echo of the last prompt, which the transcript already
     /// shows (see [`EchoFilter`]).
     /// The agent's late echo of the prompt, swallowed because the transcript
@@ -740,6 +756,11 @@ struct ActorState {
     exit: Option<ExitInfo>,
     exited_emitted: bool,
     stopping: bool,
+}
+
+struct LocalTurnUsage {
+    request_id: String,
+    latest: Option<UsageUpdate>,
 }
 
 impl ActorState {
@@ -1143,7 +1164,6 @@ impl ActorState {
         self.last_progress = Instant::now();
         let update = match update {
             SessionUpdate::ConfigOptions { config_options } => SessionUpdate::ConfigOptions { config_options: self.shape_options(config_options) },
-            SessionUpdate::Usage(usage) => SessionUpdate::Usage(local_window(&self.launch, usage)),
             other => other,
         };
         if let SessionUpdate::Unknown(unknown) = &update
@@ -1236,6 +1256,14 @@ impl ActorState {
                 });
                 if let Some(quota) = quota {
                     self.emit(SessionEvent::Quota(quota));
+                }
+                if self.launch.provider() == Provider::Local {
+                    if let Some(turn) = self.local_turn_usage.as_mut()
+                        && usage.used.is_some_and(|used| used > 0)
+                    {
+                        turn.latest = Some(UsageUpdate { used: usage.used, size: usage.size, meta: None });
+                    }
+                    return;
                 }
             }
             _ => {}
@@ -1469,7 +1497,9 @@ impl ActorState {
             }
         }
         let mut wanted: Vec<(&'static str, String)> = Vec::new();
-        if let Some(effort) = self.launch.deferred_effort().map(str::to_string).or(implicit_effort) {
+        let local_claude = matches!(&self.launch, AgentLaunch::Claude(options) if !options.opencode
+            && options.local.as_ref().is_some_and(|local| local.kind.is_agent()));
+        if !local_claude && let Some(effort) = self.launch.deferred_effort().map(str::to_string).or(implicit_effort) {
             // Native Gemini advertises thought_level; other adapters use
             // effort/reasoning_effort. Respect the returned protocol IDs.
             let id = ["effort", "reasoning_effort", "thought_level"].into_iter()
@@ -1623,6 +1653,9 @@ impl ActorState {
         self.open_tools.clear();
         self.last_progress = Instant::now();
         self.submitted_prompts.insert(request_id.clone(), blocks.clone());
+        if local_context_window(&self.launch).is_some() {
+            self.local_turn_usage = Some(LocalTurnUsage { request_id: request_id.clone(), latest: None });
+        }
         if let AgentLaunch::Gemini(options) = &self.launch
             && let Some(guidance) = options.initial_prompt_prefix.as_deref()
         {
@@ -2111,6 +2144,16 @@ impl ActorState {
             Internal::PromptResult { request_id, result } => {
                 self.flush_chunk();
                 self.submitted_prompts.remove(&request_id);
+                if let Some(turn) = self.local_turn_usage.take_if(|turn| turn.request_id == request_id)
+                    && let Ok(response) = &result
+                    && !matches!(response.get("stopReason").and_then(Value::as_str), Some("cancelled" | "refusal"))
+                    && self.reducer.foreground() != TurnPhase::Cancelling
+                {
+                    let usage = turn.latest.map_or_else(UsageUpdate::default, |usage| {
+                        completed_local_usage(&self.launch, usage, response)
+                    });
+                    self.emit_update(SessionUpdate::Usage(usage));
+                }
                 let Some(reply) = self.pending_submits.remove(&request_id) else {
                     // Already answered at the write, so this is the turn's own
                     // outcome arriving — and it is the *only* notice the turn
@@ -2552,13 +2595,37 @@ pub fn content_blocks_to_values(blocks: &[ContentBlock]) -> Vec<Value> {
         .collect()
 }
 
-/// A local agent's context size is the window ThingMaker served the model
-/// with. Claude Code does not know a local model and reports a guess.
-fn local_window(launch: &AgentLaunch, mut usage: crate::acp::updates::UsageUpdate) -> crate::acp::updates::UsageUpdate {
-    if let AgentLaunch::Claude(launch) = launch
-        && let Some(local) = launch.local.as_ref()
+fn local_context_window(launch: &AgentLaunch) -> Option<u64> {
+    match launch {
+        AgentLaunch::Claude(options) => options.local.as_ref().map(|local| local.window),
+        AgentLaunch::Codex(options) if options.local => options.config.get("model_context_window").and_then(Value::as_u64),
+        _ => None,
+    }
+    .filter(|window| *window > 0)
+}
+
+fn completed_local_usage(launch: &AgentLaunch, mut usage: UsageUpdate, response: &Value) -> UsageUpdate {
+    // The chat agent can report Ollama's loaded size. External agents use
+    // ThingMaker's configured window for the model alias (Claude guesses).
+    let chat = matches!(launch, AgentLaunch::Claude(options)
+        if options.local.as_ref().is_some_and(|local| local.kind == crate::agents::local::LocalKind::Chat));
+    if !chat || !usage.size.is_some_and(|size| size > 0) {
+        usage.size = local_context_window(launch);
+    }
+
+    // OpenCode 1.19.x can report only the prompt (including cache) in its
+    // context update. Use the response total when its input matches that
+    // update. Other versions may return usage summed across model calls.
+    if matches!(launch, AgentLaunch::Claude(options) if options.opencode)
+        && let Some(counters) = response.get("usage")
+        && let Some(input) = counters.get("inputTokens").and_then(Value::as_u64)
+        && let Some(total) = counters.get("totalTokens").and_then(Value::as_u64)
     {
-        usage.size = Some(local.window);
+        let cached = |key| counters.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let prompt = input.saturating_add(cached("cachedReadTokens")).saturating_add(cached("cachedWriteTokens"));
+        if usage.used == Some(prompt) && total >= prompt {
+            usage.used = Some(total);
+        }
     }
     usage
 }
@@ -2578,7 +2645,7 @@ fn shape_local_options(launch: &AgentLaunch, options: Value) -> Value {
                         "currentValue": local.model,
                         "options": [{ "value": local.model, "name": local.model, "description": "Local agent" }]
                     }))
-                } else if id == "mode" {
+                } else if id == "mode" || (launch.opencode && category == "thought_level") {
                     Some(option)
                 } else {
                     // Effort, Fast mode, Ultracode and the rest are Claude's
@@ -2641,14 +2708,31 @@ mod task_list_tests {
     }
 
     #[test]
-    fn a_local_agents_context_size_is_the_window_it_was_served_with() {
-        use crate::acp::updates::UsageUpdate;
+    fn local_context_uses_the_loaded_chat_window_and_the_configured_agent_window() {
         use crate::agents::local::{LocalKind, LocalTarget};
         let mut options = crate::agents::claude::launch::ClaudeLaunchOptions::new("/w", "/usr/bin/node", vec!["adapter.js".into()]);
         options.local = Some(LocalTarget { kind: LocalKind::Agent, model: "qwen3:8b".into(), served: "qwen3:8b-thingmaker-16k".into(), window: 16384, home: "/d".into() });
         let reported = UsageUpdate { used: Some(9000), size: Some(200_000), meta: None };
-        assert_eq!(local_window(&AgentLaunch::Claude(options), reported.clone()).size, Some(16384));
-        let claude = AgentLaunch::Claude(crate::agents::claude::launch::ClaudeLaunchOptions::new("/w", "/usr/bin/node", vec!["adapter.js".into()]));
-        assert_eq!(local_window(&claude, reported).size, Some(200_000), "Claude's own sessions keep what they report");
+        assert_eq!(completed_local_usage(&AgentLaunch::Claude(options.clone()), reported.clone(), &Value::Null).size, Some(16384));
+        options.local.as_mut().unwrap().kind = LocalKind::Chat;
+        assert_eq!(completed_local_usage(&AgentLaunch::Claude(options), reported.clone(), &Value::Null), reported);
+
+        let mut options = codex::CodexLaunchOptions::new("/w", "/usr/bin/codex");
+        assert_eq!(local_context_window(&AgentLaunch::Codex(options.clone())), None);
+        options.local = true;
+        options.config.insert("model_context_window".into(), 32768.into());
+        assert_eq!(completed_local_usage(&AgentLaunch::Codex(options), reported, &Value::Null).size, Some(32768));
+    }
+
+    #[test]
+    fn opencode_adds_output_only_when_the_prompt_usage_matches_the_context_update() {
+        let mut options = claude::ClaudeLaunchOptions::new("/w", "/usr/bin/opencode", vec![]);
+        options.opencode = true;
+        let launch = AgentLaunch::Claude(options);
+        let reported = UsageUpdate { used: Some(9000), size: Some(16384), meta: None };
+        let response = json!({ "usage": { "inputTokens": 1000, "cachedReadTokens": 8000, "outputTokens": 200, "totalTokens": 9200 } });
+        assert_eq!(completed_local_usage(&launch, reported.clone(), &response).used, Some(9200));
+        let aggregate = json!({ "usage": { "inputTokens": 2000, "cachedReadTokens": 16000, "outputTokens": 500, "totalTokens": 18500 } });
+        assert_eq!(completed_local_usage(&launch, reported, &aggregate).used, Some(9000));
     }
 }

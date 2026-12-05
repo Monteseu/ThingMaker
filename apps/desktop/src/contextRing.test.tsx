@@ -73,12 +73,25 @@ describe("the ring", () => {
     expect(screen.queryByText("Last reply")).toBeNull();
   });
 
-  it("is hidden without a window size, and for Local Models", () => {
+  it("is hidden without both measurements", () => {
     session("gemini", 5000, null);
     const { container, rerender } = render(<ContextRing sessionId="s1" />);
     expect(container.innerHTML).toBe("");
-    session("local", 5000, 16384);
+    session("local", null, 16384);
     rerender(<ContextRing sessionId="s1" />);
     expect(container.innerHTML).toBe("");
+  });
+
+  it("shows exact local counts and replaces them with the next measured turn", () => {
+    session("local", 12_400, 131_072);
+    const { rerender } = render(<ContextRing sessionId="s1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Last turn context: 12,400 of 131,072 tokens (9%)" }));
+    expect(screen.getByRole("dialog", { name: "Last turn context" })).toBeTruthy();
+    expect(screen.getByText("12,400 / 131,072")).toBeTruthy();
+    expect(screen.getByText("9% used")).toBeTruthy();
+    session("local", 8192, 16384);
+    rerender(<ContextRing sessionId="s1" />);
+    expect(screen.getByText("8,192 / 16,384")).toBeTruthy();
+    expect(screen.getByText("50% used")).toBeTruthy();
   });
 });

@@ -5,7 +5,7 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseLocalModel, localModelId, type Combo, type LocalStatus, type OrchestratorChoice, type ProviderModel } from "@thingmaker/contracts";
+import { EMPTY_COMBO, parseLocalModel, localModelId, type Combo, type LocalStatus, type OrchestratorChoice, type ProviderModel } from "@thingmaker/contracts";
 
 const calls = vi.hoisted(() => ({ api: {} as Record<string, ReturnType<typeof vi.fn>> }));
 vi.mock("./ipc", () => ({
@@ -20,6 +20,7 @@ import { LocalModelsCard } from "./components/LocalModelsCard";
 import { ConfigPickers } from "./components/ConfigPickers";
 import { TeamChart } from "./components/TeamChart";
 import { LocalBadge } from "./components/LocalBadge";
+import { StartBox } from "./components/WorkspaceView";
 
 const model = (id: string, name: string, description: string): ProviderModel => ({ id, name, description, needsCredits: false, efforts: [], inputImage: false, isDefault: false });
 const localCatalog = [model("@chat/llama3.1:8b", "llama3.1:8b", "Chat · 8B"), model("@chat/qwen3:8b", "qwen3:8b", "Chat · 8B"), model("@agent/qwen3:8b", "qwen3:8b", "Agent · 8B")];
@@ -197,6 +198,24 @@ describe("a team with local models", () => {
     fireEvent.click(local[0]!);
     expect(combo.workers[1]).toMatchObject({ provider: "local", model: "@agent/qwen3:8b" });
   });
+
+  it("uses the chosen model's levels when configuring a local teammate", () => {
+    const gemma = { ...model("@agent/gemma4", "Gemma 4", "Agent"), efforts: ["off", "on"], defaultEffort: "off" };
+    const qwen = { ...model("@agent/@opencode/qwen4", "Qwen4", "Agent"), efforts: ["off", "low", "max"], defaultEffort: "low" };
+    const team = { ...EMPTY_COMBO, workers: [{ name: "Local reviewer", provider: "local" as const, model: gemma.id, capabilities: [] }] };
+    const lead = { provider: "local" as const, model: qwen.id };
+    const change = vi.fn();
+    useStore.setState({ providerModels: { local: [gemma, qwen] } });
+    render(<TeamChart combo={team} onChange={change} orchestrator={lead} />);
+    fireEvent.click(screen.getByRole("button", { name: /Leads.*Qwen4/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "Effort" })).getByRole("button", { name: "Max" }));
+    expect(change).toHaveBeenLastCalledWith({ ...lead, effort: "max" }, team);
+    fireEvent.click(screen.getByRole("button", { name: /Local reviewer/ }));
+    const helperEffort = screen.getByRole("group", { name: "Effort" });
+    expect(within(helperEffort).queryByRole("button", { name: "Max" })).toBeNull();
+    fireEvent.click(within(helperEffort).getByRole("button", { name: "On" }));
+    expect(change).toHaveBeenLastCalledWith(lead, { ...team, workers: [{ ...team.workers[0], effort: "on" }] });
+  });
 });
 
 describe("a local chat", () => {
@@ -252,6 +271,55 @@ describe("suggested helpers", () => {
 });
 
 describe("starting a local session", () => {
+  const reasoningModel = {
+    ...model("@chat/qwen4", "Qwen4", "Chat"),
+    efforts: ["off", "low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "off",
+  };
+
+  it("uses a conversation's effort without changing the saved default", () => {
+    const saved = { local: { model: reasoningModel.id, reasoningEffort: "low" } };
+    const local = useStore.getState().providers?.find((entry) => entry.provider === "local")!;
+    useStore.setState({
+      sessionDefaults: saved,
+      providerModels: { local: [...localCatalog, reasoningModel] },
+      providers: [...(["claude", "codex", "gemini"] as const).map((provider) => ({ provider, label: provider, resolved: null })), local],
+    } as never);
+    vi.mocked(api.sessionOpen).mockReturnValue(new Promise(() => undefined));
+    render(<StartBox workspaceId="w1" name="Test" trusted quick />);
+    const effort = screen.getByRole("button", { name: "Reasoning effort" });
+    expect(effort.textContent).toContain("Low");
+    fireEvent.click(effort);
+    fireEvent.click(screen.getByRole("option", { name: "Extra high" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(api.sessionOpen).toHaveBeenCalledWith(expect.objectContaining({ provider: "local", model: reasoningModel.id, reasoningEffort: "xhigh" }));
+    expect(useStore.getState().sessionDefaults).toEqual(saved);
+  });
+
+  it("offers a conversation override for a team lead without editing the team", () => {
+    const lead = { ...reasoningModel, id: "@agent/@codex/qwen4" };
+    const preset = { id: "local-team", name: "Local team", orchestrator: { provider: "local" as const, model: lead.id, effort: "medium" }, combo: EMPTY_COMBO, updatedAt: 0 };
+    useStore.setState({ providerModels: { local: [...localCatalog, lead] } });
+    vi.mocked(api.sessionOpen).mockReturnValue(new Promise(() => undefined));
+    render(<StartBox workspaceId="w1" name="Test" trusted initialPreset={preset} />);
+    const effort = screen.getByRole("button", { name: "Reasoning effort" });
+    expect(effort.textContent).toContain("Medium");
+    fireEvent.click(effort);
+    fireEvent.click(screen.getByRole("option", { name: "Off" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(api.sessionOpen).toHaveBeenCalledWith(expect.objectContaining({ model: lead.id, reasoningEffort: "off", combo: preset.combo }));
+    expect(preset.orchestrator.effort).toBe("medium");
+  });
+
+  it("hides effort for a model without thinking controls", () => {
+    useStore.setState({ sessionDefaults: { local: { model: localCatalog[0]!.id, reasoningEffort: "high" } } });
+    render(<StartBox workspaceId="w1" name="Test" trusted quick />);
+    fireEvent.click(screen.getByTitle("Provider and model"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Local Models" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "llama3.1:8b · Chat" }));
+    expect(screen.queryByRole("button", { name: "Reasoning effort" })).toBeNull();
+  });
+
   it("opens on the model the chip shows when none was picked", async () => {
     const projection = emptyProjection();
     projection.attachment = "attached";
