@@ -108,6 +108,16 @@ describe("team chip", () => {
     expect(screen.getByRole("button", { name: /team: Art Fixer/ })).toBeTruthy();
   });
 
+  it("defers a lead account switch on the same provider with the new team", () => {
+    const alternate = { ...studio, orchestrator: { ...studio.orchestrator, accountId: "work" } };
+    useStore.setState({ teamPresets: [alternate] });
+    render(<TeamChip disabled={false} sessionId="s1" />);
+    fireEvent.click(screen.getByRole("button", { name: /team: / }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Art Fixer/ }));
+    expect(useStore.getState().pendingProvider.s1).toMatchObject({ provider: "claude", accountId: "work", combo: studio.combo });
+    expect(saveTeam).not.toHaveBeenCalled();
+  });
+
   it("leaves a lead on another provider for the next message", async () => {
     render(<TeamChip disabled={false} sessionId="s1" />);
     fireEvent.click(screen.getByRole("button", { name: /team: / }));
@@ -131,6 +141,28 @@ describe("team chip", () => {
     expect(screen.getByRole("button", { name: /team: Gemini crew/ })).toBeTruthy();
   });
 
+  it("leaves the team: the lead stays and works alone", async () => {
+    useStore.setState({ teams: { s1: studio.combo } } as never);
+    render(<TeamChip disabled={false} sessionId="s1" />);
+    fireEvent.click(screen.getByRole("button", { name: /team: / }));
+    fireEvent.mouseEnter(screen.getByRole("menuitemradio", { name: /No team \(solo\)/ }));
+    expect(screen.getByRole("note").textContent).toContain("No helpers: the lead works alone.");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /No team \(solo\)/ }));
+    await vi.waitFor(() => expect(saveTeam).toHaveBeenCalledWith("s1", { workers: [], nativeSubagents: false }));
+    expect(setConfigOption).not.toHaveBeenCalled();
+    expect(useStore.getState().pendingProvider.s1).toBeUndefined();
+    expect(screen.getByRole("button", { name: /Set team/ })).toBeTruthy();
+  });
+
+  it("keeps the team's name under another lead, and gives its own lead back", async () => {
+    useStore.setState({ teams: { s1: studio.combo }, pendingProvider: { s1: { provider: "codex" } } } as never);
+    render(<TeamChip disabled={false} sessionId="s1" />);
+    fireEvent.click(screen.getByRole("button", { name: /team: Art Fixer/ }));
+    expect(screen.getByRole("menuitemradio", { name: /Art Fixer, with another lead/ }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /^(?!.*another lead).*Art Fixer/ }));
+    await vi.waitFor(() => expect(useStore.getState().pendingProvider.s1).toBeUndefined());
+  });
+
   it("goes to Teams to make or change one", () => {
     render(<TeamChip disabled={false} sessionId="s1" />);
     fireEvent.click(screen.getByRole("button", { name: /team: / }));
@@ -150,6 +182,9 @@ describe("a new session", () => {
     fireEvent.click(screen.getByRole("button", { name: /Set team/ }));
     expect(screen.queryByText("This session's own team")).toBeNull();
     expect(within(screen.getByRole("menu")).getByText("Art Fixer")).toBeTruthy();
+    expect(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: /No team \(solo\)/ }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /No team \(solo\)/ }));
+    expect(saveTeam).not.toHaveBeenCalled();
   });
 
   it("offers Ultracode inside the model menu, not as a chip", () => {

@@ -3,7 +3,7 @@ import { ACCOUNT_PROVIDERS, asConfigOptions, isConfigOptionGroup, isEffortOption
 import { t } from "../i18n";
 import { useStore } from "../store";
 import { isLocalModelId, localFacts, localKindLabel, localKindNote } from "../localModels";
-import { hasConversation, presetMatches } from "../team";
+import { hasConversation } from "../team";
 import { accountName } from "./ProviderAccounts";
 import { IconBolt, IconCheck, IconChevron } from "./icons";
 
@@ -40,8 +40,8 @@ const FILTER_FROM = 12;
 /**
  * The other providers, one click away. A session belongs to its provider's
  * program, so switching continues the work in a new session there, briefed
- * from this one (the same hand-off the team editor uses). A session on a
- * saved team preset keeps the preset's lead; the team decides that.
+ * from this one (the same hand-off the team editor uses). A team's lead is
+ * only where the session starts: switching keeps the helpers.
  */
 /** What choosing another provider does: start fresh, or continue the conversation there. */
 function switchTitle(started: boolean, provider: Provider): string {
@@ -56,8 +56,6 @@ function ProviderSwitch({ sessionId }: { sessionId: string }) {
     const foreground = s.sessions[sessionId]?.projection.foreground;
     return foreground === "running" || foreground === "cancelling";
   });
-  const team = useStore((s) => s.teams[sessionId]);
-  const presets = useStore((s) => s.teamPresets);
   const providers = useStore((s) => s.providers);
   const pending = useStore((s) => s.pendingProvider[sessionId]);
   const setPending = useStore((s) => s.setPendingProvider);
@@ -66,9 +64,7 @@ function ProviderSwitch({ sessionId }: { sessionId: string }) {
   const localImages = useStore((s) => (s.providerModels.local ?? []).some((model) => isLocalImageModel(model.id)));
   if (!provider) return null;
   const chosen = pending?.provider ?? provider;
-  const preset = presets.find((candidate) => presetMatches(candidate, provider, team));
   const why = (other: Provider): string | null => {
-    if (preset) return t("This session runs the team “{preset}”, led by {provider}. Change the team to switch.", { preset: preset.name, provider: PROVIDER_LABELS[provider] });
     if (running) return t("Wait for the running turn to finish.");
     const info = providers?.find((candidate) => candidate.provider === other);
     if (other === "local" && localImages) return null;
@@ -89,7 +85,8 @@ function ProviderSwitch({ sessionId }: { sessionId: string }) {
             onClick={() => {
               // Only marks where the next message goes; choosing this
               // session's own provider again undoes it.
-              setPending(sessionId, other === provider ? null : { provider: other });
+              if (pending?.accountId && other === pending.provider) return;
+              setPending(sessionId, other === provider ? null : { provider: other, ...(pending?.combo ? { combo: pending.combo } : {}) });
             }}
             title={other === provider ? t("This session runs on {provider}", { provider: PROVIDER_LABELS[other] }) : (blocked ?? switchTitle(started, other))}
             type="button"
@@ -116,20 +113,25 @@ function AccountSwitch({ sessionId }: { sessionId: string }) {
     if (provider && ACCOUNT_PROVIDERS.includes(provider)) void loadAccounts(provider);
   }, [provider, loadAccounts]);
   if (!provider || !accounts || accounts.length < 2) return null;
+  const selectedAccount = pending?.accountId ?? (pending ? undefined : sessionAccount);
   return (
     <div className="model-menu-providers model-menu-accounts" role="group" aria-label={t("Account")}>
-      {accounts.map((account) => (
-        <button
-          aria-pressed={!pending && sessionAccount ? account.id === sessionAccount : account.active}
-          className={`model-menu-provider ${(!pending && sessionAccount ? account.id === sessionAccount : account.active) ? "model-menu-provider-on" : ""}`}
-          key={account.id}
-          onClick={() => !(!pending && sessionAccount ? account.id === sessionAccount : account.active) && void setActiveAccount(provider, account.id, pending ? undefined : sessionId)}
-          title={account.auth?.account ?? undefined}
-          type="button"
-        >
-          {accountName(account)}
-        </button>
-      ))}
+      {accounts.map((account) => {
+        const selected = selectedAccount ? account.id === selectedAccount : account.active;
+        return (
+          <button
+            aria-pressed={selected}
+            className={`model-menu-provider ${selected ? "model-menu-provider-on" : ""}`}
+            disabled={Boolean(pending?.accountId && !selected)}
+            key={account.id}
+            onClick={() => !selected && void setActiveAccount(provider, account.id, pending ? undefined : sessionId)}
+            title={account.auth?.account ?? undefined}
+            type="button"
+          >
+            {accountName(account)}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -364,8 +366,10 @@ export function ModelMenu({
   const ultracodeEnabled = ultracode ? fastOn(ultracode) : false;
   const set = (option: SessionConfigOption | undefined, value: string) => {
     if (!option || value === option.currentValue) return;
-    if (pending) setPending(sessionId, option.configId === "model" ? { provider: pending.provider, model: value } : { ...pending, effort: value });
-    else void setConfigOption(sessionId, option.configId, value);
+    if (pending) {
+      const { effort: _effort, ...choice } = pending;
+      setPending(sessionId, option.configId === "model" ? { ...choice, model: value } : { ...pending, effort: value });
+    } else void setConfigOption(sessionId, option.configId, value);
   };
 
   return (
