@@ -1512,7 +1512,15 @@ export type RelayView = {
 export type RemoteDevice = { id: string; name: string; pairedAt: number; lastSeen: number | null; connected: boolean };
 
 /** An open pairing: the QR the phone scans, and the code it carries. */
-export type RemotePairing = { code: string; expiresAt: number; payload: string; qrSvg: string };
+export type RemotePairing = {
+  code: string;
+  expiresAt: number;
+  payload: string;
+  qrSvg: string;
+  /** The phone screens in a browser (an iPhone's Safari), opening on the pairing form; absent without an address. */
+  browserUrl?: string | null;
+  browserQrSvg?: string | null;
+};
 
 /** Relay: both meet at the user's Cloudflare Worker. Direct: the user's own tunnel reaches the computer. */
 export type ConnectionMode = "relay" | "direct";

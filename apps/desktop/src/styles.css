@@ -8160,6 +8160,11 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   height: 100%;
 }
 
+.phone-browser-url {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .phone-code {
   font-size: 22px;
   letter-spacing: 0.08em;
@@ -12592,6 +12597,21 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   margin: 0;
   padding-left: 4px;
   list-style: none;
+
+/* The phone screens in a browser that has not paired yet (an iPhone's Safari). */
+.browser-pairing {
+  min-height: var(--android-viewport-height, 100vh);
+  overflow-y: auto;
+}
+
+.browser-pairing-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+
+.browser-pairing-form label {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -12770,3 +12790,11 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   cursor: none;
 }
 
+.browser-pairing-form .input {
+  font-size: 16px; /* Safari zooms into a smaller field. */
+}
+
+.browser-pairing-steps {
+  text-align: left;
+  padding-left: 20px;
+}
