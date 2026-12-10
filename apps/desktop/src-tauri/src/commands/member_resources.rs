@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use tauri::State;
 use thingmaker_supervisor::{DesktopError, agents::{Provider, accounts}, delegation::WorkerSlot,
     integrations::member_resources::{self, ResourceCatalog, ResolvedResources}};
+use thingmaker_supervisor::agents::local::{AgentHarness, LocalAccess};
 use crate::state::AppState;
 use super::{CommandResult, storage_error};
 
@@ -50,9 +51,16 @@ fn catalog_for(state: &AppState, root: Option<&Path>) -> CommandResult<ResourceC
     Ok(member_resources::catalog_with_homes(&home, &folder, &codex_folder, root)?.with_local_images(thingmaker_supervisor::agents::local::images::readiness(&images)))
 }
 
-fn check_harness(state: &AppState, provider: Provider) -> CommandResult<()> {
-    let resolved = state.resolve_provider(provider)?;
-    if provider == Provider::Codex { return Ok(()) }
+fn catalog_provider(harness: AgentHarness) -> Provider {
+    match harness { AgentHarness::Claude => Provider::Claude, AgentHarness::Codex => Provider::Codex, AgentHarness::Opencode => Provider::Local }
+}
+
+fn check_harness(state: &AppState, harness: AgentHarness, access: LocalAccess) -> CommandResult<()> {
+    if harness == AgentHarness::Opencode {
+        return thingmaker_supervisor::agents::local::opencode::agent_binary(access).map(|_| ()).map_err(DesktopError::not_ready)
+    }
+    let resolved = state.resolve_provider(catalog_provider(harness))?;
+    if harness == AgentHarness::Codex { return Ok(()) }
     let script = resolved.prefix_args.first().ok_or_else(|| DesktopError::not_ready("Claude ACP adapter script is unavailable"))?;
     member_resources::check_harness(Path::new(script))
 }
@@ -86,16 +94,18 @@ fn local_catalog(state: &AppState, catalog: ResourceCatalog, root: Option<&Path>
 }
 
 #[tauri::command]
-pub fn member_resources_catalog(workspace_id: Option<String>, provider: Provider, local: Option<bool>, state: State<'_, AppState>) -> CommandResult<CatalogView> {
-    if !matches!(provider, Provider::Claude | Provider::Codex) { return Err(DesktopError::unsupported("Member resources require Claude Code or Codex")) }
+pub fn member_resources_catalog(workspace_id: Option<String>, provider: AgentHarness, local: Option<bool>, local_access: Option<LocalAccess>, state: State<'_, AppState>) -> CommandResult<CatalogView> {
+    if provider == AgentHarness::Opencode && local != Some(true) { return Err(DesktopError::unsupported("OpenCode requires a local model")) }
     let root = workspace_root(&state, workspace_id)?;
-    let catalog = catalog_for(&state, root.as_deref())?.for_provider(provider);
+    let catalog = catalog_for(&state, root.as_deref())?.for_provider(catalog_provider(provider));
     let local = local.unwrap_or(false);
-    let catalog = if local {
+    let access = local_access.unwrap_or_default();
+    // A local agent running with the user's own permissions sees what the user sees.
+    let catalog = if local && access == LocalAccess::Sandbox {
         let env = super::session::launch_environment(&state).resolve(std::env::vars()).into_iter().collect();
-        local_catalog(&state, catalog, root.as_deref(), provider, &env)
+        local_catalog(&state, catalog, root.as_deref(), catalog_provider(provider), &env)
     } else { catalog };
-    Ok(CatalogView { catalog, problem: check_harness(&state, provider).err().map(|error| error.message) })
+    Ok(CatalogView { catalog, problem: check_harness(&state, provider, access).err().map(|error| error.message) })
 }
 
 /// Copies a provider's skills into ~/.thingmaker/imported-skills, or brings
@@ -114,22 +124,24 @@ pub async fn imported_skills_setup(provider: String, workspace_id: Option<String
 }
 
 pub fn resolve(state: &AppState, root: &Path, slot: &WorkerSlot) -> CommandResult<Option<ResolvedResources>> {
-    resolve_for(state, root, slot.provider, slot.model.as_deref(), slot.resources.as_ref())
+    resolve_for(state, root, slot.provider, slot.model.as_deref(), slot.resources.as_ref(), LocalAccess::Sandbox)
 }
 
-pub fn resolve_for(state: &AppState, root: &Path, provider: Provider, model: Option<&str>, selection: Option<&member_resources::ResourceSelection>) -> CommandResult<Option<ResolvedResources>> {
+pub fn resolve_for(state: &AppState, root: &Path, provider: Provider, model: Option<&str>, selection: Option<&member_resources::ResourceSelection>, access: LocalAccess) -> CommandResult<Option<ResolvedResources>> {
     let Some(selection) = selection else { return Ok(None) };
-    let harness = if provider == Provider::Local { model.and_then(thingmaker_supervisor::agents::local::agent_harness).unwrap_or(provider) } else { provider };
-    if !matches!(harness, Provider::Claude | Provider::Codex) {
-        return Err(DesktopError::unsupported("Custom member resources require Claude Code or Codex. Switch provider or restore inherited resources."));
-    }
+    let harness = match provider {
+        Provider::Local => model.and_then(thingmaker_supervisor::agents::local::agent_harness),
+        Provider::Claude => Some(AgentHarness::Claude),
+        Provider::Codex => Some(AgentHarness::Codex),
+        Provider::Gemini => None,
+    }.ok_or_else(|| DesktopError::unsupported("Select a supported agent harness or restore inherited resources."))?;
     if selection.skills.len() + selection.mcps.len() > 5000 {
         return Err(DesktopError::limit_exceeded("Too many selected resources"));
     }
-    check_harness(state, harness)?;
-    let catalog = catalog_for(state, Some(root))?.for_provider(harness);
+    check_harness(state, harness, access)?;
+    let catalog = catalog_for(state, Some(root))?.for_provider(catalog_provider(harness));
     let environment = super::session::launch_environment(state).resolve(std::env::vars()).into_iter().collect();
-    let catalog = if provider == Provider::Local { local_catalog(state, catalog, Some(root), harness, &environment) } else { catalog };
+    let catalog = if provider == Provider::Local && access == LocalAccess::Sandbox { local_catalog(state, catalog, Some(root), catalog_provider(harness), &environment) } else { catalog };
     let resolved = member_resources::resolve(&catalog, selection, &environment)?;
     if resolved.mcps.contains_key(thingmaker_supervisor::delegation::mcp::SERVER_NAME) {
         return Err(DesktopError::conflict("A selected server uses ThingMaker's reserved team-server name"));

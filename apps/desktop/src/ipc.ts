@@ -5,6 +5,7 @@
  * There is no generic invoke passthrough: the renderer can only call the
  * commands enumerated in `@thingmaker/contracts`.
  */
+import type { LocalAccess } from "@thingmaker/contracts";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   COMMANDS,
@@ -176,6 +177,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 }
 
 export type OpenRequest = {
+  localAccess?: LocalAccess;
   forkSource?: { workspaceId: string; agentSessionId: string };
   resources?: MemberResourceSelection;
   workspaceId: string;
@@ -320,7 +322,7 @@ export const api = {
   skillRemove: (scope: SkillScope, workspaceId: string | null, directoryName: string, keepBackup: boolean) =>
     call<RemovedSkill>(COMMANDS.skillRemove, { request: { scope, workspaceId, directoryName, keepBackup } }),
   mcpOverview: (workspaceId: string | null) => call<McpOverview>(COMMANDS.mcpOverview, { workspaceId }),
-  memberResources: (workspaceId: string | null, provider: Provider, local = false) => call<MemberResourceCatalog>(COMMANDS.memberResources, { workspaceId, provider, local }),
+  memberResources: (workspaceId: string | null, provider: Provider | "opencode", local = false, localAccess?: LocalAccess) => call<MemberResourceCatalog>(COMMANDS.memberResources, { workspaceId, provider, local, ...(localAccess ? { localAccess } : {}) }),
   /** Copies every skill the provider has into ThingMaker's imported-skills folder, or brings the copies up to date; reload the catalog afterwards. */
   importedSkillsSetup: (provider: ImportedSkillsProvider, workspaceId: string | null) => call<ImportedSkillsStatus>(COMMANDS.importedSkillsSetup, { provider, workspaceId }),
   mcpCatalog: () => call<McpCatalogEntry[]>(COMMANDS.mcpCatalog),
@@ -480,6 +482,7 @@ export const api = {
   },
   providerLoginCancel: (runId: string) => call<boolean>(COMMANDS.providerLoginCancel, { runId }),
   providerModels: (provider: Provider) => call<ProviderModel[]>(COMMANDS.providerModels, { provider }),
+  localOpencodeVersion: (update: boolean) => call<{ installed: string; latest: string; updateAvailable: boolean }>(COMMANDS.localOpencodeVersion, { update }),
   localStatus: () => call<LocalStatus>(COMMANDS.localStatus),
   localStart: () => call<string>(COMMANDS.localStart),
   localPull: (name: string, onEvent: (event: LocalPullEvent) => void) => {

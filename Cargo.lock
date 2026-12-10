@@ -5572,6 +5572,7 @@ name = "thingmaker-supervisor"
 version = "2.6.0"
 dependencies = [
  "blake3",
+ "dunce",
  "ignore",
  "junction",
  "libc",

@@ -1,5 +1,5 @@
 // Windows MCP stdio needs pipes created outside the AppContainer. The host
-// translates the transport only. Its child is always the sandbox launcher.
+// translates the transport. Only its fixed, built-in team relay runs on the host.
 const { createServer } = require("node:http");
 const { randomUUID } = require("node:crypto");
 const { createInterface } = require("node:readline");
@@ -44,11 +44,23 @@ input.once("line", line => {
     try {
       if (!http) {
         if (id || req.method !== "POST") return res.writeHead(404).end();
-        const { command, args, env } = sandboxCommand(entry.spec, environment);
-        const child = new StdioClientTransport({
-          command: launcher, args: ["--thingmaker-appcontainer", command, ...(args ?? [])],
-          cwd: resolve(workspace, entry.spec.cwd || "."), env,
-        });
+        let transport;
+        if (entry.spec.team) {
+          // The delegation pipe accepts the host identity and a per-session token.
+          // Never use a workspace-provided program, arguments or cwd for this child.
+          transport = {
+            command: launcher, args: ["--thingmaker-mcp"], cwd: __dirname,
+            env: { ...process.env, THINGMAKER_MCP_SOCKET: entry.spec.team.socket, THINGMAKER_MCP_TOKEN: entry.spec.team.token },
+          };
+        } else {
+          const spec = entry.spec.sandbox;
+          const { command, args, env } = sandboxCommand(spec, environment);
+          transport = {
+            command: launcher, args: ["--thingmaker-appcontainer", command, ...args],
+            cwd: resolve(workspace, spec.cwd || "."), env,
+          };
+        }
+        const child = new StdioClientTransport(transport);
         http = new StreamableHTTPServerTransport({
           sessionIdGenerator: randomUUID, onsessioninitialized: key => entry.sessions.set(key, http),
         });

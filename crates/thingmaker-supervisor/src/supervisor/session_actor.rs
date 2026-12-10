@@ -289,6 +289,8 @@ pub struct Snapshot {
     /// without them cannot be given one while it runs.
     pub leads_team: bool,
     pub web_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_access: Option<crate::agents::local::LocalAccess>,
     /// The agent's own id for the session, once `session/new` has answered.
     pub agent_session_id: Option<String>,
     pub process: ProcessState,
@@ -1905,6 +1907,7 @@ impl ActorState {
             handle: self.handle.clone(),
             provider: self.launch.provider(),
             web_available: crate::integrations::member_resources::WEB_SUPPORTED && self.config.builtin_web,
+            local_access: self.launch.local_access(),
             agent_session_id: self.agent_session_id.clone(),
             process: self.process,
             attachment: self.attachment,

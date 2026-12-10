@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use super::{
-    launch::{CodexLaunchOptions, approval_policy, initialize_params, sandbox_mode},
+    launch::{CodexLaunchOptions, approval_policy, initialize_params},
     quota::quota_from_rate_limits,
 };
 use crate::{
@@ -193,7 +193,7 @@ impl CodexBridge {
                         "effort" => state.effort = value.filter(|effort| effort != "default"),
                         "mode" => {
                             state.stance = match value.as_deref() {
-                                Some("workspace-write") => PermissionStance::AcceptEdits,
+                                Some(mode) if mode == inner.launch.execution_mode(PermissionStance::AcceptEdits) => PermissionStance::AcceptEdits,
                                 _ => PermissionStance::ReadOnly,
                             }
                         }
@@ -272,7 +272,7 @@ impl CodexBridge {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| inner.launch.root.to_string_lossy().into_owned());
-        let mut thread = json!({ "cwd": cwd, "approvalPolicy": approval_policy(stance), "sandbox": sandbox_mode(stance) });
+        let mut thread = json!({ "cwd": cwd, "approvalPolicy": approval_policy(stance), "sandbox": inner.launch.execution_mode(stance) });
         if let Some(model) = &model {
             thread["model"] = Value::String(model.clone());
         }
@@ -386,8 +386,8 @@ impl CodexBridge {
             .clone()
             .or_else(|| current.and_then(|model| model.get("defaultReasoningEffort")).and_then(Value::as_str).map(str::to_string));
         json!([
-            { "id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": sandbox_mode(state.stance),
-              "options": [ { "value": "workspace-write", "name": "Edit the workspace" }, { "value": "read-only", "name": "Read only" } ] },
+            { "id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": self.inner.launch.execution_mode(state.stance),
+              "options": [ { "value": self.inner.launch.execution_mode(PermissionStance::AcceptEdits), "name": if self.inner.launch.execution_mode(PermissionStance::AcceptEdits) == "danger-full-access" { "User permissions" } else { "Edit the workspace" } }, { "value": "read-only", "name": "Read only" } ] },
             { "id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": current_effort, "options": efforts },
             { "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current_model, "options": model_options }
         ])
@@ -465,6 +465,7 @@ fn capitalise(text: &str) -> String {
 
 /// The per-turn sandbox policy for a stance.
 fn sandbox_policy(stance: PermissionStance, launch: &CodexLaunchOptions) -> Value {
+    if launch.execution_mode(stance) == "danger-full-access" { return json!({"type":"dangerFullAccess"}) }
     match stance {
         PermissionStance::AcceptEdits => json!({
             "type": "workspaceWrite",
@@ -932,6 +933,22 @@ enum Open {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_permissions_apply_to_codex_threads_and_turns() {
+        use crate::agents::local::LocalAccess;
+        let mut launch = CodexLaunchOptions::new("/work", "codex");
+        launch.local = true;
+        let edit = PermissionStance::AcceptEdits;
+        assert_eq!(launch.execution_mode(edit), "workspace-write");
+        assert_eq!(sandbox_policy(edit, &launch)["type"], "workspaceWrite");
+        launch.local_access = LocalAccess::User;
+        assert_eq!(launch.execution_mode(edit), "danger-full-access");
+        assert_eq!(sandbox_policy(edit, &launch)["type"], "dangerFullAccess");
+        assert_eq!(sandbox_policy(PermissionStance::ReadOnly, &launch)["type"], "readOnly");
+        launch.local = false;
+        assert_eq!(sandbox_policy(edit, &launch)["type"], "workspaceWrite");
+    }
 
     #[test]
     fn messages_become_full_messages_and_tools_become_tool_calls() {

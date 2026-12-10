@@ -79,10 +79,10 @@ export function membersOf(entry: Pick<TeamFileEntry, "orchestrator" | "combo">):
 }
 
 /** Loads the member-resources catalogs for these harnesses (user scope). One that fails is left out. */
-export async function loadResourceCatalogs(harnesses: readonly ResourceHarness[], load: (workspaceId: string | null, provider: Provider, local?: boolean) => Promise<MemberResourceCatalog>): Promise<ResourceCatalogs> {
+export async function loadResourceCatalogs(harnesses: readonly ResourceHarness[], load: (workspaceId: string | null, provider: Provider | "opencode", local?: boolean) => Promise<MemberResourceCatalog>): Promise<ResourceCatalogs> {
   const found = await Promise.all(
     harnesses.map(async (harness) => {
-      const [provider, local] = harness.startsWith("local:") ? [harness.slice(6) as Provider, true] : [harness as Provider, false];
+      const [provider, local] = harness.startsWith("local:") ? [harness.slice(6) as Provider | "opencode", true] : [harness as Provider, false];
       try {
         return [harness, await (local ? load(null, provider, true) : load(null, provider))] as const;
       } catch {
