@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { t } from "../i18n";
+import { linkifyText, type LinkHandler } from "../markdown";
 import { ExtractionWarnings } from "./DocumentWarnings";
 
 type Segment = { kind: "text"; text: string } | { kind: "document"; name: string; content: string; warnings: string[] };
@@ -32,8 +33,8 @@ function DocumentPreview({ document }: { document: Extract<Segment, { kind: "doc
   );
 }
 
-export function DocumentText({ text }: { text: string }) {
+export function DocumentText({ text, onLink }: { text: string; onLink?: LinkHandler }) {
   return <>{documentSegments(text).map((segment, index) => segment.kind === "document"
     ? <DocumentPreview document={segment} key={index} />
-    : <pre className="text" key={index}>{segment.text}</pre>)}</>;
+    : <pre className="text" key={index}>{linkifyText(segment.text, onLink)}</pre>)}</>;
 }

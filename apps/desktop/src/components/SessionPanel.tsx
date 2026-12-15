@@ -96,7 +96,7 @@ function Blocks({ blocks, markdown, onLink, workspaceId, editIn }: { blocks: Con
             return markdown ? (
               <Markdown key={index} onCopyCode={copyText} onImage={workspaceImageRenderer(workspaceId, editIn)} onLink={onLink} onPath={onPath} source={block.text} />
             ) : (
-              <DocumentText text={block.text} key={index} />
+              <DocumentText key={index} onLink={onLink} text={block.text} />
             );
           case "image":
             return <BlockImage data={block.data} full={remoteFull((block as { thingmakerFull?: unknown }).thingmakerFull)} key={index} mimeType={block.mimeType} uri={block.uri} workspaceId={workspaceId} />;
