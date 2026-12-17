@@ -63,6 +63,7 @@ fn content_type(path: &std::path::Path) -> &'static str {
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
         _ => "application/octet-stream",

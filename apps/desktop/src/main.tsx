@@ -5,6 +5,8 @@ import { CrewWidget } from "./components/CrewWidget";
 import "./styles.css";
 import { IS_REMOTE } from "./remote/mode";
 import { restoreZoom } from "./zoom";
+import { BrowserPairing } from "./remote/BrowserPairing";
+import { browserHasToken, inBrowser } from "./remote/bridge";
 
 // Platform styles (scrollbars, fonts, the phone's drawer) key off this attribute.
 if (/Windows/i.test(navigator.userAgent)) document.documentElement.dataset.platform = "windows";
@@ -26,8 +28,12 @@ if (!container) {
 const label = (window as unknown as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } }).__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
 // The main window opens at the zoom it was left at; the widget keeps its own size.
 if (!IS_REMOTE && label !== "crew") restoreZoom();
+// A browser that has not paired yet (an iPhone's Safari) pairs first; the
+// screens would only be turned away without a token. A pairing link opens
+// the form even in a browser paired before.
+const unpairedBrowser = IS_REMOTE && inBrowser() && (!browserHasToken() || /pair=/.test(window.location.hash));
 createRoot(container).render(
   <React.StrictMode>
-    {!IS_REMOTE && label === "crew" ? <CrewWidget /> : <App />}
+    {unpairedBrowser ? <BrowserPairing /> : !IS_REMOTE && label === "crew" ? <CrewWidget /> : <App />}
   </React.StrictMode>,
 );

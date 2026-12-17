@@ -60,7 +60,7 @@ with your own sign-in, and never reads, stores or passes on a token.
 | 🧠 **Shared memory** | One project memory — decisions, conventions, facts — that the orchestrator, its workers and you read and write (`memory_read`, `memory_write`), plus a live task board. |
 | 🖼️ **Inline images** | Images agents generate or read show up right in the transcript, including Codex's generated images. |
 | 🔌 **MCP servers in one click** | Install Playwright, Context7, GitHub and others from a catalog, or paste any server's config or `mcp add` command. ThingMaker test-starts it, then writes it through each provider's own `mcp add`, so Claude Code, Codex and Antigravity all have it. Secrets stay in the keychain as `${NAME}` references. |
-| 📱 **On your phone** | An Android app follows and drives the Mac's sessions and Big Things from anywhere, through your own relay on Cloudflare: read transcripts live, send and steer, answer a Big Thing, pause and resume, and get notified when one needs you. Paired by QR code, locked by your fingerprint, revocable per phone — see [On your phone](#4-on-your-phone). |
+| 📱 **On your phone** | An Android app (or Safari on an iPhone, from the Home Screen) follows and drives the Mac's sessions and Big Things from anywhere, through your own relay on Cloudflare: read transcripts live, send and steer, answer a Big Thing, pause and resume, and get notified when one needs you. Paired by QR code, locked by your fingerprint, revocable per phone — see [On your phone](#4-on-your-phone). |
 | 🔍 **Review and tools** | Diffs and baselines, git staging and commits, worktrees, an integrated terminal, file browsing, artifacts and skills. |
 | 🔐 **Your accounts, your machine** | Each provider signs in through its own flow and keeps its own credentials. Switch accounts from the Providers panel. Everything runs locally. |
 
@@ -360,6 +360,28 @@ and file writes stay on the computer. The app notifies you when a Big Thing
 needs input, is blocked or is done, or a worker's job fails; it can ask for
 your fingerprint or screen lock when it opens (on by default, in its menu),
 and it speaks English or Spanish. Revoke a phone in **Settings → Phone**.
+
+**On an iPhone, or any browser.** There is no iPhone app to install: the
+same screens open in Safari and can live on the Home Screen. When you press
+**Pair a phone**, a second QR code appears for iPhones. The Camera opens it in
+Safari with the code filled in.
+
+1. **Let Safari reach the address.** A browser can't send a Cloudflare Access
+   service token, so a relay or tunnel that only lets the token through turns
+   Safari away. Either reach the computer through **Tailscale** (the free
+   Tailscale app on the iPhone, and *Direct* mode with
+   `tailscale serve 47321`, which only your own devices can reach), or add a
+   second Access policy that lets your own email in (Allow, with a one-time
+   code by email). Safari then asks you to sign in once and keeps the cookie.
+2. **Add it to the Home Screen before pairing.** The Home Screen copy keeps its
+   own storage, apart from Safari's. Open the address, tap **Share → Add to
+   Home Screen**, open ThingMaker from there and type the code shown on the
+   computer. (Or choose **Use it in Safari instead** and pair Safari itself.)
+
+The browser is listed with the phones in **Settings → Phone** and is revoked
+the same way. It can do what the Android app's screens do, attachments
+included. It does not notify you while it is closed, has no fingerprint lock
+and no widgets, and can't install apps.
 
 **Installing apps without a cable.** **Settings → Phone → Send an app…** puts
 any `.apk` on a connected phone, and an `.apk` an agent names in a session

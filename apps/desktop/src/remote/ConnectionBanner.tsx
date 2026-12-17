@@ -4,7 +4,7 @@
  * phone's pairing was revoked.
  */
 import { useEffect, useState } from "react";
-import { bridge, type ConnectionState } from "./bridge";
+import { bridge, forgetBrowserToken, inBrowser, type ConnectionState } from "./bridge";
 import { t } from "../i18n";
 
 export function ConnectionBanner() {
@@ -14,7 +14,23 @@ export function ConnectionBanner() {
   return (
     <div className={`banner remote-banner ${state.state === "denied" ? "banner-error" : "banner-busy"}`} role="status">
       {state.state === "denied"
-        ? (state.message ?? t("This phone is not paired with the computer."))
+        ? (
+            <>
+              {state.message ?? t("This phone is not paired with the computer.")}
+              {inBrowser() && (
+                <button
+                  className="button"
+                  onClick={() => {
+                    forgetBrowserToken();
+                    window.location.replace(window.location.pathname);
+                  }}
+                  type="button"
+                >
+                  {t("Pair again")}
+                </button>
+              )}
+            </>
+          )
         : (state.message ?? (state.state === "closed" ? t("Lost the computer — reconnecting…") : t("Connecting to the computer…")))}
     </div>
   );
