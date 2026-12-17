@@ -17,8 +17,8 @@ use std::{
 };
 
 pub const MAX_SECONDS: u32 = 120;
-const ARCHIVE_BYTES: u64 = 487_211_443;
-const ARCHIVE_SHA: &str = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9";
+const ARCHIVE_BYTES: u64 = 488_251_891;
+const ARCHIVE_SHA: &str = "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1";
 const URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
 const FILES: [&str; 4] = [
     "encoder.int8.onnx",
