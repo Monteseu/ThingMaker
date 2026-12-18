@@ -605,6 +605,7 @@ export const settings: Record<string, string> = {
   "Quit and stop sessions": "Salir y detener las sesiones",
   "Changing it reloads the window; sessions carry on": "Al cambiarlo se recarga la ventana; las sesiones siguen",
   "Version {version} is available": "La versión {version} está disponible",
+  "Check for updates": "Buscar actualizaciones",
   "Up to date": "Al día",
   "Checking…": "Comprobando…",
   "Check now": "Comprobar ahora",

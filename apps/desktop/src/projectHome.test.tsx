@@ -132,12 +132,15 @@ describe("a project's home", () => {
     calls.api.memberResources = vi.fn(async () => ({ entries: [{ name: "probe", id: "skill:user:probe", kind: "skill", group: "user", available: true }], notes: [] }));
     fireEvent.click(screen.getByText("Skills and connections", { selector: "summary" }));
     fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "codex" } });
+    expect((screen.getByLabelText("Agent permissions") as HTMLSelectElement).value).toBe("sandbox");
+    fireEvent.change(screen.getByLabelText("Agent permissions"), { target: { value: "user" } });
     fireEvent.change(screen.getByLabelText("Resource mode"), { target: { value: "custom" } });
     fireEvent.click(await screen.findByRole("checkbox", { name: "probe" }));
     fireEvent.click(screen.getByRole("button", { name: "Start session" }));
     expect(openSession).toHaveBeenLastCalledWith("w1", { mode: "new" }, "local", {
-      model: "@agent/@codex/qwen2.5-coder:7b", resources: { skills: ["skill:user:probe"], mcps: [] },
+      localAccess: "user", model: "@agent/@codex/qwen2.5-coder:7b", resources: { skills: ["skill:user:probe"], mcps: [] },
     });
+    expect((screen.getByLabelText("Agent permissions") as HTMLSelectElement).value).toBe("sandbox");
   });
 
   it("offers local image models as a group of their own, and starts on one without Ollama", () => {

@@ -22,6 +22,19 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
   const loadProviderModels = useStore((s) => s.loadProviderModels);
   const openUrl = useStore((s) => s.openUrl);
   const [status, setStatus] = useState<LocalStatus | null>(null);
+  const [openCodeVersion, setOpenCodeVersion] = useState<Awaited<ReturnType<typeof api.localOpencodeVersion>>>();
+  const [checkingOpenCode, setCheckingOpenCode] = useState(false);
+  const checkOpenCode = async (update: boolean) => {
+    setCheckingOpenCode(true);
+    setProblem(null);
+    try {
+      setOpenCodeVersion(await api.localOpencodeVersion(update));
+    } catch (error) {
+      setProblem(String((error as { message?: string })?.message ?? error));
+    } finally {
+      setCheckingOpenCode(false);
+    }
+  };
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [downloads, setDownloads] = useState<Record<string, Download>>({});
@@ -137,7 +150,7 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
                 <i />
                 {state}
               </span>
-              <span className="chip small chip-private">{t("free · private")}</span>
+              <span className="chip small chip-private">{t("Local inference")}</span>
             </div>
             <div className="provider-sub">
               <span>{status?.version ? t("Ollama {version} · runs models on this computer", { version: status.version }) : t("Runs models on this computer through Ollama")}</span>
@@ -146,6 +159,12 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
           <span aria-hidden="true" className="local-foldout-arrow">›</span>
         </summary>
         <div className="local-foldout-content">
+          <div className="provider-actions">
+            <strong>OpenCode {openCodeVersion?.installed}</strong>
+            <button type="button" className="button button-small" disabled={checkingOpenCode} onClick={() => void checkOpenCode(false)}>{t("Check for updates")}</button>
+            {openCodeVersion?.updateAvailable && <button type="button" className="button button-primary button-small" disabled={checkingOpenCode} onClick={() => void checkOpenCode(true)}>{t("Update")} · {openCodeVersion.latest}</button>}
+            {openCodeVersion && !openCodeVersion.updateAvailable && <span>{t("Up to date")}</span>}
+          </div>
           <div className="provider-actions">
             {!installed ? (
               <button className="button button-primary button-small" onClick={() => void openUrl("https://ollama.com/download")} type="button">
@@ -171,7 +190,7 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
                 <div className="local-get">
                   <div className="local-get-text">
                     <strong>{t("Allow local agents to reach Ollama")}</strong>
-                    <span className="small muted">{t("Local agents run in a Windows AppContainer, which can only reach this PC. To talk to Ollama it needs your permission once, and Windows asks for an administrator's approval. Chats work without it.")}</span>
+                    <span className="small muted">{t("Sandboxed agents need one-time Windows permission to reach Ollama on this PC.")}</span>
                   </div>
                   <button className="button button-primary button-small" onClick={() => void allowLoopback()} type="button">
                     {t("Allow")}
@@ -179,7 +198,7 @@ export function LocalModelsCard({ info }: { info: ProviderInfo }) {
                 </div>
               )}
 
-              {!status.agentsAvailable && <p className="small muted local-line">{t("Install Codex or the Claude Code adapter to use local agents.")}</p>}
+              {!status.agentsAvailable && <p className="small muted local-line">{t("Install OpenCode, Codex or the Claude Code adapter to use local agents.")}</p>}
 
               <div className="local-section">
                 <span className="local-cap">{t("Installed")}</span>

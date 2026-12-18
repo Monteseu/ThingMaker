@@ -36,6 +36,7 @@ use thingmaker_supervisor::{
 
 use super::{CommandResult, storage_error};
 use crate::state::AppState;
+use thingmaker_supervisor::agents::local::LocalAccess;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -75,6 +76,8 @@ pub struct OpenRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub local_access: LocalAccess,
     pub resources: Option<ResourceSelection>,
     /// The team this session starts with. `None` keeps the one it had, or
     /// the user's default.
@@ -94,6 +97,8 @@ pub struct OpenRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct LocalSessionSetup {
     pub model: String,
+    #[serde(default)]
+    pub local_access: LocalAccess,
     pub resources: Option<ResourceSelection>,
 }
 
@@ -145,7 +150,7 @@ fn transcript_exists(state: &AppState, provider: Provider, root: &Path, session_
             conversation_path(&home, session_id).is_file() || state.accounts().iter().filter(|a| a.provider == Provider::Gemini)
                 .any(|a| conversation_path(&accounts::account_folder(&state.data_dir, a.provider, &a.id), session_id).is_file())
         }
-        Provider::Local => thingmaker_supervisor::agents::local::conversation_exists(&thingmaker_supervisor::agents::local::local_home(&state.data_dir), root, session_id),
+        Provider::Local => [LocalAccess::Sandbox, LocalAccess::User].iter().any(|access| thingmaker_supervisor::agents::local::conversation_exists(&access.home(&state.data_dir), root, session_id)),
     }
 }
 
@@ -203,6 +208,23 @@ pub(crate) fn build_launch_for_account(
     reserved: SessionId,
     account_id: &str,
 ) -> CommandResult<(LaunchTarget, AgentLaunch)> {
+    build_launch_with_access(state, record, provider, model, effort, resume, reserved, account_id, LocalAccess::Sandbox)
+}
+
+/// [`build_launch_for_account`] with the OS permissions a local agent runs
+/// with; other providers ignore them.
+#[allow(clippy::too_many_arguments)]
+fn build_launch_with_access(
+    state: &AppState,
+    record: &WorkspaceRecord,
+    provider: Provider,
+    model: Option<String>,
+    effort: Option<String>,
+    resume: Option<String>,
+    reserved: SessionId,
+    account_id: &str,
+    local_access: LocalAccess,
+) -> CommandResult<(LaunchTarget, AgentLaunch)> {
     // Resolve the pinned account before provider discovery; invalid selection
     // must never fall back to another provider account or its credentials.
     let account_folder = state.try_account_folder(provider, Some(account_id))?;
@@ -213,7 +235,7 @@ pub(crate) fn build_launch_for_account(
         if !model.as_deref().is_some_and(thingmaker_supervisor::agents::local::images::is_image_model) {
             state.resolve_provider(provider)?;
         }
-        return local_launch(state, root, record, model, effort, resume, reserved);
+        return local_launch(state, root, record, model, effort, resume, reserved, local_access);
     }
     let resolved = state.resolve_provider(provider)?;
     Ok(match provider {
@@ -286,6 +308,7 @@ fn local_launch(
     effort: Option<String>,
     resume: Option<String>,
     reserved: SessionId,
+    local_access: LocalAccess,
 ) -> CommandResult<(LaunchTarget, AgentLaunch)> {
     use thingmaker_supervisor::agents::local::{self, sandbox, LocalKind, LocalTarget};
     let id = model
@@ -293,7 +316,23 @@ fn local_launch(
         .ok_or_else(|| DesktopError::not_ready("No local model is installed. Get one in Providers, under Local Models."))?;
     let (kind, name) = local::parse_model(&id);
     let name = name.to_string();
-    let home = local::local_home(&state.data_dir);
+    let access = if kind == LocalKind::Agent { local_access } else { LocalAccess::Sandbox };
+    let home = access.home(&state.data_dir);
+    if access == LocalAccess::User {
+        std::fs::create_dir_all(home.join("tmp")).map_err(|error| DesktopError::io(error.to_string()))?;
+    }
+    let target_for = |program: &Path, programs: &[PathBuf]| -> CommandResult<LaunchTarget> {
+        if access == LocalAccess::User { return Ok(LaunchTarget::executable(program.to_owned())); }
+        sandbox::prepare(root, &home, programs).map_err(DesktopError::unsupported)?;
+        #[cfg(windows)]
+        if local::agent_harness(&id) == Some(local::AgentHarness::Opencode) {
+            thingmaker_appcontainer::prepare_opencode_paths(root, &home).map_err(DesktopError::unsupported)?;
+        }
+        let (executable, prefix_args) = sandbox::wrap(program, &[]).map_err(DesktopError::unsupported)?;
+        #[cfg(all(test, windows))]
+        let executable = std::env::var_os("THINGMAKER_WEB_TEST_DESKTOP").map(PathBuf::from).unwrap_or(executable);
+        Ok(LaunchTarget { executable, prefix_args })
+    };
     let chosen = state.with_storage(|storage| storage.setting_get::<u64>(local::WINDOW_SETTING, &name)).ok().flatten();
     let window = local::window_for(&name, chosen);
     match kind {
@@ -321,7 +360,21 @@ fn local_launch(
             options.local = Some(LocalTarget { kind, model: name.clone(), served: name, window, home });
             Ok((LaunchTarget::executable(exe), AgentLaunch::Claude(options)))
         }
-        LocalKind::Agent if local::agent_harness(&id) == Some(Provider::Codex) => {
+        LocalKind::Agent if local::agent_harness(&id) == Some(local::AgentHarness::Opencode) => {
+            let binary = local::opencode::agent_binary(access).map_err(DesktopError::not_ready)?;
+            let served = local::prepare_agent_model(&name, window).map_err(DesktopError::not_ready)?;
+            let programs = binary.parent().map(Path::to_owned).into_iter().collect::<Vec<_>>();
+            let target = target_for(&binary, &programs)?;
+            let mut options = ClaudeLaunchOptions::new(root, binary, vec!["acp".into(), "--pure".into()]);
+            options.opencode = true;
+            options.local_access = access;
+            options.reserved = reserved;
+            options.resume = resume;
+            options.permission_mode = permission_for(record);
+            options.local = Some(LocalTarget { kind, model: name, served, window, home });
+            Ok((target, AgentLaunch::Claude(options)))
+        }
+        LocalKind::Agent if local::agent_harness(&id) == Some(local::AgentHarness::Codex) => {
             let binary = state.resolve_provider(Provider::Codex)?.program;
             let version = std::thread::spawn(|| local::ollama::Ollama::local().version()).join()
                 .map_err(|_| DesktopError::not_ready("Ollama version check stopped"))?.map_err(DesktopError::not_ready)?;
@@ -332,10 +385,10 @@ fn local_launch(
             let codex_home = home.join("codex");
             std::fs::create_dir_all(&codex_home).map_err(|error| DesktopError::io(error.to_string()))?;
             let programs = binary.parent().map(Path::to_path_buf).into_iter().collect::<Vec<_>>();
-            sandbox::prepare(root, &home, &programs).map_err(DesktopError::unsupported)?;
-            let (program, prefix_args) = sandbox::wrap(&binary, &[]).map_err(DesktopError::unsupported)?;
+            let target = target_for(&binary, &programs)?;
             let mut options = CodexLaunchOptions::new(root, binary);
             options.local = true;
+            options.local_access = access;
             options.resources = Some(Default::default());
             options.codex_home = Some(codex_home);
             options.reserved = reserved;
@@ -344,7 +397,7 @@ fn local_launch(
             options.permission_mode = permission_for(record);
             options.config.insert("web_search".into(), "disabled".into());
             options.config.insert("model_context_window".into(), window.into());
-            Ok((LaunchTarget { executable: program, prefix_args }, AgentLaunch::Codex(options)))
+            Ok((target, AgentLaunch::Codex(options)))
         }
         LocalKind::Agent => {
             let adapter = state.resolve_provider(Provider::Claude).map_err(|error| DesktopError::not_ready(format!("A local agent runs Claude Code's adapter, which is missing: {}", error.message)))?;
@@ -356,14 +409,15 @@ fn local_launch(
                 .chain(adapter.prefix_args.first().map(|script| adapter_package_root(Path::new(script))))
                 .flatten()
                 .collect();
-            sandbox::prepare(root, &home, &programs).map_err(DesktopError::unsupported)?;
-            let (program, prefix) = sandbox::wrap(&adapter.program, &[]).map_err(DesktopError::unsupported)?;
+            let target = target_for(&adapter.program, &programs)?;
+
             let mut options = ClaudeLaunchOptions::new(root, adapter.program.clone(), adapter.prefix_args.clone());
+            options.local_access = access;
             options.reserved = reserved;
             options.permission_mode = permission_for(record);
             options.resume = resume;
             options.local = Some(LocalTarget { kind, model: name, served, window, home });
-            Ok((LaunchTarget { executable: program, prefix_args: prefix }, AgentLaunch::Claude(options)))
+            Ok((target, AgentLaunch::Claude(options)))
         }
     }
 }
@@ -458,7 +512,11 @@ fn restore_setup(storage: &Storage, recorded: Option<&SessionRecord>, model: Opt
 
 #[tauri::command]
 pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> CommandResult<OpenResponse> {
-    let record = trusted_workspace(&state, &request.workspace_id)?;
+    open_session(request, state.inner()).await
+}
+
+async fn open_session(request: OpenRequest, state: &AppState) -> CommandResult<OpenResponse> {
+    let record = trusted_workspace(state, &request.workspace_id)?;
     let session_id = match &request.mode {
         OpenRequestMode::New | OpenRequestMode::Fork { .. } => SessionId::reserve(),
         OpenRequestMode::Resume { session_id } => SessionId::new(session_id.clone())?,
@@ -485,7 +543,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     // has nothing to resume and would answer "resource not found". Its row
     // is a tombstone: hidden, and said so plainly.
     if let OpenRequestMode::Resume { session_id } = &request.mode
-        && !transcript_exists(&state, provider, Path::new(&record.canonical_root), session_id)
+        && !transcript_exists(state, provider, Path::new(&record.canonical_root), session_id)
     {
         if let Ok(Some(row)) = state.with_storage(|storage| storage.session_by_agent_id(&record.id, session_id)) {
             let _ = state.with_storage(|storage| storage.session_set_archive(&row.id, thingmaker_supervisor::storage::workspaces::ArchiveState::Unavailable));
@@ -528,9 +586,16 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         OpenRequestMode::New | OpenRequestMode::Fork { .. } => None,
     };
     let (model, selection) = state.with_storage(|s| restore_setup(s, recorded.as_ref(), model, request.resources.clone()))?;
-    let resolved = super::member_resources::resolve_for(&state, Path::new(&record.canonical_root), provider, model.as_deref(), selection.as_ref())?;
+    // A local session keeps the permissions it was started with; a new one
+    // takes what was asked for, and anything older stays sandboxed.
+    let saved_access = match recorded.as_ref().filter(|row| row.provider == Provider::Local) {
+        Some(row) => state.with_storage(|s| s.setting_get::<LocalSessionSetup>("localSessionSetup", &row.id)).map_err(storage_error)?.map(|saved| saved.local_access),
+        None => None,
+    };
+    let local_access = saved_access.unwrap_or(if matches!(request.mode, OpenRequestMode::New) { request.local_access } else { LocalAccess::Sandbox });
+    let resolved = super::member_resources::resolve_for(&state, Path::new(&record.canonical_root), provider, model.as_deref(), selection.as_ref(), local_access)?;
     let opened_model = model.clone();
-    let (target, mut launch) = build_launch_for_account(&state, &record, provider, model, effort, resume, session_id.clone(), &account_id)?;
+    let (target, mut launch) = build_launch_with_access(&state, &record, provider, model, effort, resume, session_id.clone(), &account_id, local_access)?;
     // A newly initialized CLI may already have a private history when the main
     // account creates its own. Resume with the chosen account only if it can read this conversation.
     if let AgentLaunch::Gemini(options) = &launch
@@ -550,7 +615,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         config.fork_from = Some(session_id.clone());
         config.fork_at = request.fork_at.clone();
     }
-    config.before_prompt = Some(super::review::turn_snapshots(&state, &record.id, &record.canonical_root));
+    config.before_prompt = Some(super::review::turn_snapshots(state, &record.id, &record.canonical_root));
 
     // Every session the user opens leads a team, even an empty one: workers
     // can be added while it runs.
@@ -568,15 +633,16 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         match thingmaker_supervisor::integrations::member_resources::apply_to_launch(resources, &mut launch) {
             Ok(files) => config.resource_files = files,
             Err(error) => {
-                super::delegation::release(&state, session_id.as_str()).await;
+                super::delegation::release(state, session_id.as_str()).await;
                 return Err(error);
             }
         }
     }
+    let config_access = launch.local_access().unwrap_or_default();
     config.launch = launch;
     #[cfg(windows)]
-    if let Err(error) = super::local_mcp::prepare(&state, &mut config).await {
-        super::delegation::release(&state, session_id.as_str()).await;
+    if let Err(error) = super::local_mcp::prepare(state, &mut config).await {
+        super::delegation::release(state, session_id.as_str()).await;
         return Err(error);
     }
     let web = super::web::prepare(&state, &mut config).await;
@@ -585,7 +651,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     let actor = match SessionActor::open(config).await {
         Ok(actor) => actor,
         Err(error) => {
-            super::delegation::release(&state, session_id.as_str()).await;
+            super::delegation::release(state, session_id.as_str()).await;
             return Err(error);
         }
     };
@@ -606,7 +672,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         .with_storage(|storage| storage.session_upsert_with_resources(&record.id, &recorded_id, origin, provider, selection.as_ref()))
         .map_err(storage_error)?;
     let local_setup = opened_model.as_ref().filter(|_| provider == Provider::Local)
-        .map(|model| LocalSessionSetup { model: model.clone(), resources: selection });
+        .map(|model| LocalSessionSetup { model: model.clone(), resources: selection, local_access: config_access });
     if let Some(setup) = &local_setup {
         state.with_storage(|s| s.setting_set("localSessionSetup", &desktop_session.id, setup)).map_err(storage_error)?;
     }
@@ -634,9 +700,9 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     }
     let _ = state.with_storage(|storage| storage.session_touch(&desktop_session.id));
     let _ = state.with_storage(|storage| storage.setting_set(super::delegation::COMBO_KEY, &super::delegation::session_scope(&desktop_session.id), &combo));
-    super::delegation::watch_orchestrator(&state, &actor);
-    super::forks::watch_nested(&state, &actor);
-    super::web::attach(&state, &actor, web);
+    super::delegation::watch_orchestrator(state, &actor);
+    super::forks::watch_nested(state, &actor);
+    super::web::attach(state, &actor, web);
     state.insert_actor(handle.id.clone(), recorded_id.clone(), actor, PathBuf::from(&record.canonical_root));
     state.set_actor_model(&handle.id, opened_model.as_deref());
     // Baseline before agent work (REV-02). Captured off the command path so a
@@ -1354,6 +1420,14 @@ mod recovery_tests {
     use super::*;
 
     #[test]
+    fn missing_local_permissions_default_to_sandbox() {
+        let previous_setup: LocalSessionSetup = serde_json::from_value(json!({"model":"@agent/gemma4:12b","resources":null})).unwrap();
+        let request: OpenRequest = serde_json::from_value(json!({"workspaceId":"w","mode":{"mode":"new"},"provider":"local","model":"@agent/gemma4:12b"})).unwrap();
+        assert_eq!(previous_setup.local_access, LocalAccess::Sandbox);
+        assert_eq!(request.local_access, LocalAccess::Sandbox);
+    }
+
+    #[test]
     fn explicit_session_account_routes_profile_without_changing_active_account() {
         use thingmaker_supervisor::{agents::accounts, storage::settings::GLOBAL_SCOPE};
         let temp = tempfile::tempdir().unwrap();
@@ -1513,7 +1587,7 @@ mod recovery_tests {
         let dest = db.workspace_upsert("destination", "destination", "destination").unwrap();
         let row = db.session_upsert(&source.id, "thread", SessionOrigin::Desktop, Provider::Local).unwrap();
         let selection = ResourceSelection { skills: vec!["skill:user:art".into()], mcps: vec![], ..Default::default() };
-        let setup = LocalSessionSetup { model: "@agent/@codex/gemma".into(), resources: Some(selection.clone()) };
+        let setup = LocalSessionSetup { model: "@agent/@codex/gemma".into(), local_access: LocalAccess::User, resources: Some(selection.clone()) };
         db.setting_set("localSessionSetup", &row.id, &setup).unwrap();
         db.session_upsert(&dest.id, "thread", SessionOrigin::Desktop, Provider::Local).unwrap();
         let origin = ForkSource {workspace_id: source.id.clone(), agent_session_id: "thread".into()};
@@ -1643,3 +1717,6 @@ mod recovery_tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod opencode_test;

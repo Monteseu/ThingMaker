@@ -604,6 +604,12 @@ pub fn apply_to_launch(mut resources: ResolvedResources, launch: &mut crate::age
     } else { None };
     match launch {
         crate::agents::AgentLaunch::Claude(options) => {
+            if options.opencode {
+                let instructions = codex_instructions(&resources);
+                options.append_system_prompt.get_or_insert_with(String::new).push_str(&instructions);
+                options.resources = Some((resources.skills, resources.mcps));
+                return Ok(staged);
+            }
             if staged.is_some() {
                 options.resources = Some((resources.skills, resources.mcps));
                 return Ok(staged);

@@ -17,8 +17,9 @@ import { ProviderMark } from "./ProviderMark";
 import { relative, RowMenu, type Row } from "./Sidebar";
 import { IconArrowUp, IconBranch, IconCheck, IconChevron, IconDots } from "./icons";
 import { t } from "../i18n";
+import { LocalAccessPicker } from "./LocalBadge";
 import { MemberResources } from "./MemberResources";
-import type { MemberResourceSelection } from "@thingmaker/contracts";
+import type { LocalAccess, MemberResourceSelection } from "@thingmaker/contracts";
 import { localKindLabel } from "../localModels";
 import { TemporaryChatButton, TemporaryChatNote } from "./TemporaryChat";
 import type { AttachmentSnapshot } from "@thingmaker/contracts";
@@ -235,6 +236,8 @@ export function StartBox({
   const chosen = provider ?? startingProvider(providers);
   const selectedModel = model ?? defaults[chosen]?.model;
   const localAgent = !preset && chosen === "local" && selectedModel?.startsWith("@agent/");
+  const [localAccess, setLocalAccess] = useState<LocalAccess>("sandbox");
+  const showAccess = preset ? preset.orchestrator.provider === "local" && preset.orchestrator.model?.startsWith("@agent/") : localAgent;
   // Claude Code and Codex sessions choose their skills and connections too
   // (Local images among them); a team's lead has its own in the team.
   const cloudAgent = !preset && (chosen === "claude" || chosen === "codex");
@@ -255,16 +258,20 @@ export function StartBox({
 
   useEffect(() => {
     input.current?.focus();
+    setLocalAccess("sandbox");
   }, [workspaceId]);
 
   const start = () => {
     if (!trusted || fileDrop.uploading) return;
     const message = text.trim() ? text : undefined;
+    const access = showAccess && localAccess === "user" ? "user" : undefined;
     if (preset) {
-      if (attachments.length) void openSessionWithPreset(workspaceId, preset, message, attachments);
+      if (access) void openSessionWithPreset(workspaceId, preset, message, attachments.length ? attachments : undefined, access);
+      else if (attachments.length) void openSessionWithPreset(workspaceId, preset, message, attachments);
       else void openSessionWithPreset(workspaceId, preset, message);
-    } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...((localAgent || cloudAgent) && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
+    } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(access ? { localAccess: access } : {}), ...((localAgent || cloudAgent) && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
     for (const file of attachments) removeAttachment(attachmentKey, file.id);
+    setLocalAccess("sandbox");
     setText("");
     onStarted?.();
   };
@@ -294,8 +301,9 @@ export function StartBox({
         rows={2}
         value={text}
       />
+      {showAccess && <LocalAccessPicker value={localAccess} onChange={setLocalAccess} />}
       {((localAgent && selectedModel) || cloudAgent) && <details><summary>{t("Skills and connections")}</summary>
-        <MemberResources initialWorkspace={workspaceId} worker={{ name, provider: localAgent ? "local" : chosen, capabilities: [], ...(selectedModel ? { model: selectedModel } : {}), ...(resources ? { resources } : {}) }} onChange={(worker) => { if (localAgent) setModel(worker.model ?? null); setResources(worker.resources); }} />
+        <MemberResources {...(localAgent ? { localAccess } : {})} initialWorkspace={workspaceId} worker={{ name, provider: localAgent ? "local" : chosen, capabilities: [], ...(selectedModel ? { model: selectedModel } : {}), ...(resources ? { resources } : {}) }} onChange={(worker) => { if (localAgent) setModel(worker.model ?? null); setResources(worker.resources); }} />
       </details>}
       {voice.panel}
       <div className="home-start-bar">
@@ -308,13 +316,14 @@ export function StartBox({
           <ModelChoice
             model={model ?? defaults[chosen]?.model ?? (chosen === "claude" ? "opus" : null)}
             onPick={(nextProvider, nextModel) => {
+              setLocalAccess("sandbox");
               setProvider(nextProvider);
               setModel(nextModel);
             }}
             provider={chosen}
           />
         )}
-        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={setPresetChoice} preset={preset} presets={presets} />}
+        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={(next) => { setLocalAccess("sandbox"); setPresetChoice(next); }} preset={preset} presets={presets} />}
         {quick && <TemporaryChatButton workspaceId={workspaceId} />}
         {voice.mic}
         <button aria-label={t("Start session")} className="send-button send-round home-start-send" disabled={!canStart} onClick={start} title={t("Start session")} type="button">
