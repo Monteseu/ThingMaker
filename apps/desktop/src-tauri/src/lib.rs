@@ -359,6 +359,7 @@ pub fn run() {
             commands::ultrareview::ultra_review_decide,
             commands::ultrareview::ultra_review_delete,
             commands::ultrareview::ultra_review_pull_requests,
+            commands::local::local_opencode_version,
             commands::local::local_status,
             commands::local::local_start,
             commands::local::local_pull,

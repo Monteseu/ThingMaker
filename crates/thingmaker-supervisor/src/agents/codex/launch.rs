@@ -38,6 +38,7 @@ pub struct CodexLaunchOptions {
     pub codex_home: Option<PathBuf>,
     /// Route this sandboxed app-server to the local Ollama Responses API.
     pub local: bool,
+    pub local_access: crate::agents::local::LocalAccess,
     /// Developer instructions for the thread: an orchestrator's briefing on
     /// its team.
     pub developer_instructions: Option<String>,
@@ -64,10 +65,19 @@ impl CodexLaunchOptions {
             resume: None,
             permission_mode: PermissionStance::ReadOnly,
             local: false,
+            local_access: Default::default(),
             codex_home: None,
             developer_instructions: None,
             config: serde_json::Map::new(),
             resources: None,
+        }
+    }
+
+    pub fn execution_mode(&self, stance: PermissionStance) -> &'static str {
+        if self.local && self.local_access == crate::agents::local::LocalAccess::User && stance == PermissionStance::AcceptEdits {
+            "danger-full-access"
+        } else {
+            sandbox_mode(stance)
         }
     }
 

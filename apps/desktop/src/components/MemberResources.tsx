@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { LOCAL_IMAGES_CONNECTION, PROVIDER_LABELS, isLocalImageModel, localAgentHarness, localModelId, parseLocalModel } from "@thingmaker/contracts";
-import type { ImportedSkillsProvider, ImportedSkillsStatus, MemberResourceCatalog, MemberResourceSelection, WorkerSlot } from "@thingmaker/contracts";
+import type { ImportedSkillsProvider, LocalAccess, ImportedSkillsStatus, MemberResourceCatalog, MemberResourceSelection, WorkerSlot } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { referencedSkills, resourceGroupLabel, storedSelection } from "../memberResourceDependencies";
 import { useStore } from "../store";
@@ -45,7 +45,7 @@ function ImportedSkillsSetup({ imports, workspaceId, onDone }: { imports: Import
 
 /** The workspace is a preview: saved references resolve against the actual
  * job workspace at launch. Selecting a group is a snapshot, never a wildcard. */
-export function MemberResources({ worker, onChange, initialWorkspace = "" }: { initialWorkspace?: string; worker: WorkerSlot; onChange: (worker: WorkerSlot) => void }) {
+export function MemberResources({ worker, onChange, initialWorkspace = "", localAccess }: { localAccess?: LocalAccess; initialWorkspace?: string; worker: WorkerSlot; onChange: (worker: WorkerSlot) => void }) {
   const workspaces = useStore((s) => s.workspaces);
   const account = useStore((s) => `${s.accounts.claude?.find((entry) => entry.active)?.id ?? ""}:${s.accounts.codex?.find((entry) => entry.active)?.id ?? ""}`);
   const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
@@ -58,7 +58,7 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
   const models = useStore((s) => s.providerModels.local);
   const loadModels = useStore((s) => s.loadProviderModels);
   const harness = localHarness ?? worker.provider;
-  const supported = harness === "claude" || harness === "codex";
+  const supported = harness === "claude" || harness === "codex" || harness === "opencode";
   const custom = worker.resources !== undefined;
   // Local Models' list says whether pictures can be made here: it holds the
   // installed image models once image generation is set up.
@@ -75,13 +75,13 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
     let cancelled = false;
     setCatalog(null);
     setError(null);
-    const preview = localHarness ? api.memberResources(workspaceId || null, harness, true) : api.memberResources(workspaceId || null, harness);
+    const preview = localHarness ? api.memberResources(workspaceId || null, harness, true, localAccess ?? "sandbox") : api.memberResources(workspaceId || null, harness);
     void preview.then(
       (value) => { if (!cancelled) setCatalog(value); },
       (failure: unknown) => { if (!cancelled) setError(errorText(failure)); },
     );
     return () => { cancelled = true; };
-  }, [workspaceId, refresh, supported, custom, account, harness, localHarness]);
+  }, [workspaceId, refresh, supported, custom, account, harness, localHarness, localAccess]);
 
   if (!supported && !custom) return null;
   // Custom starts with Local images ticked where it is on by default, asked
@@ -115,11 +115,11 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
     <section className="member-resources" aria-label={t("Skills and connections")}>
       <div className="row wrap">
         {localHarness && <label>{t("Harness")} <select className="input" value={localHarness} onChange={(event) => onChange({
-          ...worker, model: localModelId("agent", parseLocalModel(worker.model).name, event.target.value === "codex" ? "codex" : "claude"),
+          ...worker, model: localModelId("agent", parseLocalModel(worker.model).name, event.target.value === "opencode" ? "opencode" : event.target.value === "codex" ? "codex" : "claude"),
         })}>
-          {(["claude", "codex"] as const).filter((id) => id === localHarness ||
+          {(["claude", "codex", "opencode"] as const).filter((id) => id === localHarness ||
             models?.some((model) => model.id === localModelId("agent", parseLocalModel(worker.model).name, id)))
-            .map((id) => <option key={id} value={id}>{id === "codex" ? "Codex" : "Claude Code"}</option>)}
+            .map((id) => <option key={id} value={id}>{id === "codex" ? "Codex" : id === "opencode" ? "OpenCode" : "Claude Code"}</option>)}
         </select></label>}
         <strong>{t("Skills and connections")}</strong>
         <select className="input" aria-label={t("Resource mode")} value={custom ? "custom" : "inherit"} onChange={(event) => event.target.value === "inherit" ? inherit() : void startCustom()}>

@@ -330,7 +330,7 @@ impl WorkerLauncher for HostLauncher {
                 state.with_storage(|s| s.setting_set(thingmaker_supervisor::storage::workspaces::SESSION_ACCOUNT, &row.id, &account)).map_err(storage_error)?;
             }
             if spec.slot.provider == Provider::Local && let Some(model) = &spec.slot.model {
-                let setup = super::session::LocalSessionSetup { model: model.clone(), resources: spec.slot.resources.clone() };
+                let setup = super::session::LocalSessionSetup { local_access: Default::default(), model: model.clone(), resources: spec.slot.resources.clone() };
                 state.with_storage(|s| s.setting_set("localSessionSetup", &row.id, &setup)).map_err(storage_error)?;
             }
             let parent_agent_id = state.agent_session_id(&spec.orchestrator);

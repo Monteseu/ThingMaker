@@ -2,6 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(thingmaker_appcontainer::ATTRIBUTES_ARG) {
+        let roots: Vec<_> = std::env::args_os().skip(2).map(std::path::PathBuf::from).collect();
+        if let [workspace, home] = roots.as_slice() {
+            if thingmaker_appcontainer::grant_opencode_paths(workspace, home).is_ok() { return }
+        }
+        std::process::exit(1);
+    }
     // An agent starting its ThingMaker MCP server runs this executable as a
     // stdio relay; no window, no app state.
     if std::env::args().nth(1).as_deref() == Some(thingmaker_supervisor::delegation::socket::RELAY_ARG) {

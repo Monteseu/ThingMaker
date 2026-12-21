@@ -64,6 +64,20 @@ describe("local model ids and sessions", () => {
 describe("the Local Models card", () => {
   const info = { provider: "local" as const, label: "Local Models", resolved: { provider: "local", program: "/usr/local/bin/ollama", prefixArgs: [], source: "discovered" }, auth: { provider: "local", loggedIn: false } } as never;
 
+  it("checks OpenCode and updates the detected installation", async () => {
+    vi.mocked(api.localStatus).mockResolvedValue(status());
+    vi.mocked(api.localOpencodeVersion)
+      .mockResolvedValueOnce({ installed: "1.18.19", latest: "1.19.6", updateAvailable: true })
+      .mockResolvedValueOnce({ installed: "1.19.6", latest: "1.19.6", updateAvailable: false });
+    const { container } = render(<LocalModelsCard info={info} />);
+    fireEvent.click(container.querySelector("summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Update · 1.19.6/ }));
+    expect(await screen.findByText("Up to date")).toBeTruthy();
+    expect(api.localOpencodeVersion).toHaveBeenNthCalledWith(1, false);
+    expect(api.localOpencodeVersion).toHaveBeenNthCalledWith(2, true);
+  });
+
   it("starts collapsed and keeps model controls and drafts when reopened", async () => {
     vi.mocked(api.localStatus).mockResolvedValue(status());
     const { container } = render(<LocalModelsCard info={info} />);
