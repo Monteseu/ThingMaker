@@ -14,6 +14,43 @@ function notOnThePhone(what: string): never {
   throw { code: "UNSUPPORTED", message: `${what} is done on the computer, not from the phone.`, retry: "never" };
 }
 
+/** The computer takes attachments up to 10 MiB, as from the Android app. */
+const MAX_ATTACHMENT = 10 * 1024 * 1024;
+const MAX_FILES = 8;
+
+/** A browser's own file picker (an iPhone's Safari): Photos, Files, the camera. */
+function pickInBrowser(): Promise<Picked[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.style.display = "none";
+    const done = (picked: Picked[]) => {
+      input.remove();
+      resolve(picked);
+    };
+    input.addEventListener("cancel", () => done([]));
+    input.addEventListener("change", () => {
+      const files = [...(input.files ?? [])].filter((file) => file.size <= MAX_ATTACHMENT).slice(0, MAX_FILES);
+      void Promise.all(files.map(readPicked)).then((picked) => done(picked.filter((file): file is Picked => file !== null)));
+    });
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
+function readPicked(file: File): Promise<Picked | null> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result ?? "");
+      resolve({ name: file.name, dataBase64: url.slice(url.indexOf(",") + 1) });
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
+
 /** Commands answered on the phone; undefined when the computer answers. */
 const LOCAL: Record<string, (args: Args) => Promise<unknown>> = {
   async confirm_dialog(args) {
@@ -35,8 +72,7 @@ const LOCAL: Record<string, (args: Args) => Promise<unknown>> = {
   },
   async attachment_pick() {
     const native = window.ThingMakerNative;
-    if (!native?.pickFiles) return [];
-    const files = await askNative<Picked[]>((id) => native.pickFiles?.(id));
+    const files = native?.pickFiles ? await askNative<Picked[]>((id) => native.pickFiles?.(id)) : await pickInBrowser();
     // Each file goes to the computer, which keeps it as an attachment.
     const added = [];
     for (const file of files) added.push(await bridge().call("attachment_add_bytes", { request: file }));

@@ -7,8 +7,9 @@
  * In the Android app the screens are bundled and the app opens the socket
  * itself — through the relay or the user's tunnel, with the Access headers —
  * and sends the hello with this phone's token, so the page never holds a
- * secret. In a desktop browser, for testing, the socket is the page's own, on
- * the origin that served it, with the token from `#token=` in the address.
+ * secret. In a browser (an iPhone's Safari, or a desktop one), the socket is
+ * the page's own, on the origin that served it, with the token the browser
+ * got when it paired (`BrowserPairing`) or from `#token=` in the address.
  */
 
 import { t } from "../i18n";
@@ -126,6 +127,40 @@ function openSocket(path: string): Socket {
 }
 
 const TOKEN_KEY = "thingmaker.remote.token";
+
+/** The screens in a browser (an iPhone's Safari), not inside the Android app. */
+export function inBrowser(): boolean {
+  return !window.ThingMakerNative?.socketOpen;
+}
+
+/** Whether this browser holds a phone token, or has one in its address. */
+export function browserHasToken(): boolean {
+  if (/token=([A-Za-z0-9_-]{20,})/.test(window.location.hash)) return true;
+  try {
+    return Boolean(localStorage.getItem(TOKEN_KEY));
+  } catch {
+    return false;
+  }
+}
+
+/** Keeps the token a browser was given when it paired. */
+export function keepBrowserToken(value: string): boolean {
+  try {
+    localStorage.setItem(TOKEN_KEY, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Drops a browser's token, so it shows the pairing form again. */
+export function forgetBrowserToken() {
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Nothing kept.
+  }
+}
 
 function token(): string {
   const fromHash = /token=([A-Za-z0-9_-]{20,})/.exec(window.location.hash)?.[1];

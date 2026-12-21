@@ -296,6 +296,19 @@ export function PhoneSection() {
                 </div>
               </div>
             )}
+            {pairing?.browserUrl && pairing.browserQrSvg && (
+              <div className="phone-pairing set-pairing">
+                <div className="phone-qr" dangerouslySetInnerHTML={{ __html: pairing.browserQrSvg }} />
+                <div>
+                  <p className="small">
+                    <strong>{t("On an iPhone, or any browser")}</strong>
+                  </p>
+                  <p className="small">{t("Scan this with the Camera. It opens ThingMaker in Safari with the code filled in. To keep it on the Home Screen, add it there first and type the code in the copy you open from there.")}</p>
+                  <p className="small muted">{t("The browser can't send an Access service token: reach the address through Tailscale, or let your own sign-in through Cloudflare Access.")}</p>
+                  <p className="small mono phone-browser-url">{pairing.browserUrl.replace(/#.*$/, "")}</p>
+                </div>
+              </div>
+            )}
             {status.devices.length === 0 && !pairing && <SettingRow hint={t("Pair one to follow your sessions from it")} name={t("No phones yet")} />}
             {status.devices.map((device) => (
               <SettingRow
