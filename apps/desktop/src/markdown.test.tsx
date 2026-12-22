@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { Markdown, parseBlocks } from "./markdown";
+import { DocumentText } from "./components/DocumentText";
 
 describe("markdown blocks", () => {
   it("parses headings, fenced code, lists, quotes and tables", () => {
@@ -29,6 +30,15 @@ describe("markdown blocks", () => {
     fireEvent.click(screen.getByText("https://en.wikipedia.org/wiki/Foo_(bar)"));
     expect(opened.mock.calls).toEqual([["https://example.com/a_b_c"], ["https://en.wikipedia.org/wiki/Foo_(bar)"]]);
     expect(document.body.textContent).toContain("). Done.");
+  });
+
+  it("links a bare address in a person's message and leaves the rest as typed", () => {
+    const opened = vi.fn();
+    const { container } = render(<DocumentText onLink={opened} text={"and this? https://github.com/Pau-mbox/ThingMaker.\n*not bold* `not code`"} />);
+    fireEvent.click(screen.getByText("https://github.com/Pau-mbox/ThingMaker"));
+    expect(opened.mock.calls).toEqual([["https://github.com/Pau-mbox/ThingMaker"]]);
+    expect(container.textContent).toBe("and this? https://github.com/Pau-mbox/ThingMaker.\n*not bold* `not code`");
+    expect(container.querySelector("em, code")).toBeNull();
   });
 
   it("shows an artifact's link as a named pill that opens in the browser", () => {

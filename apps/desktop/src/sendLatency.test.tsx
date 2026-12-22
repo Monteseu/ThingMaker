@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AttachmentSnapshot, Mention, Snapshot, SubmissionOutcome } from "@thingmaker/contracts";
 
@@ -137,4 +137,15 @@ it("sends and queues a large document by id, keeping compact warnings for editin
   vi.mocked(api.sessionQueue).mockResolvedValue({ removed: item } as Awaited<ReturnType<typeof api.sessionQueue>>);
   await act(async () => { await useStore.getState().editQueued("s", "q"); });
   expect(useStore.getState().attachments.s).toEqual(restore.attachments);
+});
+
+it("links an address in the message while it is still sending", async () => {
+  const openUrl = vi.fn(async () => undefined);
+  vi.mocked(api.sessionSubmit).mockReturnValue(deferred<{ requestId: string; outcome: SubmissionOutcome }>().promise);
+  useStore.setState({ openUrl, drafts: { s: "see https://example.com/docs." } });
+  render(<PendingPrompt sessionId="s" />);
+  act(() => { void useStore.getState().send("s"); });
+  expect(screen.getByRole("status").textContent).toBe("Sending…");
+  fireEvent.click(screen.getByText("https://example.com/docs"));
+  expect(openUrl).toHaveBeenCalledWith("https://example.com/docs");
 });

@@ -131,8 +131,9 @@ export type PathHandler = { reveal: (path: string) => void; preview?: (path: str
 // it is matched as its own group, not looked behind for: lookbehind needs
 // Safari 16.4, and a pattern the WebView cannot compile stops the whole app.
 const PROSE_PATH = "(^|[\\s(\\[])((?:~\\/|\\/[\\w.@+-]+\\/)[\\w.@+\\/-]*)";
+const BARE_URL = /https?:\/\/[^\s<>"'`]+/.source;
 const INLINE = new RegExp(
-  /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)|(~~[^~]+~~)|(!\[[^\]]*\]\([^)]*\))|(\[[^\]]+\]\([^)]*\))|(<https?:\/\/[^>\s]+>)|(https?:\/\/[^\s<>"'`]+)/.source + `|${PROSE_PATH}`,
+  /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)|(~~[^~]+~~)|(!\[[^\]]*\]\([^)]*\))|(\[[^\]]+\]\([^)]*\))|(<https?:\/\/[^>\s]+>)/.source + `|(${BARE_URL})|${PROSE_PATH}`,
 );
 
 /**
@@ -212,6 +213,25 @@ function linkTo(href: string, label: ReactNode | null, key: number, onLink?: Lin
       {label ?? href}
     </button>
   );
+}
+
+/**
+ * Plain text with its bare addresses linked as Markdown links them, and
+ * nothing else read as Markdown: what a person typed stays as typed.
+ */
+export function linkifyText(text: string, onLink?: LinkHandler): ReactNode[] {
+  const out: ReactNode[] = [];
+  let position = 0;
+  let key = 0;
+  for (const match of text.matchAll(new RegExp(BARE_URL, "g"))) {
+    const href = bareUrl(match[0]);
+    if (match.index > position) out.push(text.slice(position, match.index));
+    key += 1;
+    out.push(linkTo(href, null, key, onLink));
+    position = match.index + href.length;
+  }
+  if (position < text.length) out.push(text.slice(position));
+  return out;
 }
 
 export type ImageRenderer = (src: string, alt: string) => ReactNode | null;
