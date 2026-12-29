@@ -3,6 +3,7 @@ import { IS_REMOTE } from "../remote/mode";
 import { PhoneAppSettings } from "../remote/PhoneAppSettings";
 import type { Provider, QuickChat } from "@thingmaker/contracts";
 import { PROVIDERS, PROVIDER_LABELS } from "@thingmaker/contracts";
+import { useRowDrag } from "../sidebarDrag";
 import { useStore, sessionTitle, basenameOf as basename, isWorkerIn, sessionContinuation } from "../store";
 import { api } from "../ipc";
 import { ProviderBadge } from "./ProviderMark";
@@ -94,6 +95,11 @@ function sessionOrderKey(row: Row): string | null {
   return row.id === null ? null : JSON.stringify([row.workspaceId, row.id]);
 }
 
+/** What makes a row draggable: the list it is in and its key there. */
+function orderProps(order: { scope: string; key: string | null } | undefined) {
+  return order?.key ? { "data-order-scope": order.scope, "data-order-key": order.key } : {};
+}
+
 function orderSessionRows(rows: Row[], stored: unknown, newestFirst = false): Row[] {
   if (!Array.isArray(stored) || stored.length === 0) return rows;
   const positions = new Map(stored.map((key, index) => [key, index]));
@@ -130,6 +136,7 @@ function SessionRow({
   renaming,
   onRename,
   depth = 0,
+  order,
 }: {
   row: Row;
   showProject?: boolean;
@@ -138,6 +145,8 @@ function SessionRow({
   onRename: (title: string | null) => void;
   /** How deep it is nested: under a session, a fork of a fork, … */
   depth?: number;
+  /** Its place in a list you can rearrange by dragging. */
+  order?: { scope: string; key: string | null } | undefined;
 }) {
   const temporary = useStore((s) => s.quickChats.some((chat) => chat.workspaceId === row.workspaceId && chat.temporary));
   const view = useStore((s) => s.view);
@@ -198,6 +207,7 @@ function SessionRow({
     <li
       className={`session-li ${row.archived ? "archived" : ""} ${depth > 0 ? (row.fork ? "session-nested" : "session-worker") : ""}`}
       style={depth > 0 ? { marginLeft: 14 * depth } : undefined}
+      {...orderProps(order)}
       onContextMenu={(event) => {
         event.preventDefault();
         onMenu({
@@ -896,7 +906,7 @@ export function Sidebar() {
   });
 
   const allPinned = orderSessionRows(groups.flatMap((group) => group.pinnedRows), sessionOrders.pinned);
-  // Quick chats are listed on their own, newest first, below the projects.
+  // Quick chats are listed on their own below the projects, newest first until rearranged.
   const projectGroups = groups.filter((group) => !quickById.has(group.workspace.id));
   if (projectOrder.length > 0) {
     const positions = new Map(projectOrder.map((id, index) => [id, index]));
@@ -916,29 +926,45 @@ export function Sidebar() {
     setProjectOrder(next);
     remember(PROJECT_ORDER_KEY, next);
   };
+  const quickPositions = new Map((Array.isArray(sessionOrders.quick) ? sessionOrders.quick : []).map((id, index) => [id, index]));
+  const quickPosition = (id: string) => quickPositions.get(id) ?? -1;
   const quickGroups = groups
     .filter((group) => quickById.has(group.workspace.id))
-    .sort((a, b) => (quickById.get(b.workspace.id)?.createdAt ?? 0) - (quickById.get(a.workspace.id)?.createdAt ?? 0));
+    .sort((a, b) =>
+      quickPosition(a.workspace.id) - quickPosition(b.workspace.id)
+      || (quickById.get(b.workspace.id)?.createdAt ?? 0) - (quickById.get(a.workspace.id)?.createdAt ?? 0),
+    );
   const manyProjects = projectGroups.length > 1;
-  const menuProject = projectGroups.find(({ workspace }) => workspace.id === menu?.row.workspaceId);
-  const orderScope = menu?.row.pinned ? "pinned" : `project:${menu?.row.workspaceId}`;
-  const moveKeys = (menu?.row.pinned ? allPinned : menuProject?.rootRows ?? [])
-    .map(sessionOrderKey)
-    .filter((key): key is string => key !== null);
-  const menuKey = menu ? sessionOrderKey(menu.row) : null;
-  const moveIndex = menuKey === null ? -1 : moveKeys.indexOf(menuKey);
-  const moveSession = (step: number) => {
-    const destination = moveIndex + step;
-    if (!menu || menuKey === null || moveIndex < 0 || destination < 0 || destination >= moveKeys.length) return;
-    const next = [...moveKeys];
-    next.splice(moveIndex, 1);
-    next.splice(destination, 0, menuKey);
-    const saved = sessionOrders[orderScope];
-    const missing = Array.isArray(saved) ? saved.filter((key) => typeof key === "string" && !next.includes(key)) : [];
-    const orders = { ...sessionOrders, [orderScope]: [...next, ...missing] };
-    restoreSessionFocus.current = menu.trigger;
+  /** The keys of one rearrangeable list, in the order shown. A quick chat goes
+   *  by its workspace, which it has before its session starts. */
+  const orderKeys = (scope: string): string[] => {
+    if (scope === "quick") return quickGroups.map(({ workspace }) => workspace.id);
+    const rows = scope === "pinned" ? allPinned : projectGroups.find(({ workspace }) => scope === `project:${workspace.id}`)?.rootRows ?? [];
+    return rows.map(sessionOrderKey).filter((key): key is string => key !== null);
+  };
+  /** Moves one row before another of its list, or to the end. */
+  const placeSession = (scope: string, key: string, before: string | null) => {
+    const keys = orderKeys(scope);
+    if (!keys.includes(key)) return;
+    const next = keys.filter((other) => other !== key);
+    const index = before === null ? -1 : next.indexOf(before);
+    next.splice(index < 0 ? next.length : index, 0, key);
+    const saved = sessionOrders[scope];
+    const missing = Array.isArray(saved) ? saved.filter((other) => typeof other === "string" && !next.includes(other)) : [];
+    const orders = { ...sessionOrders, [scope]: [...next, ...missing] };
     setSessionOrders(orders);
     remember(SESSION_ORDERS_KEY, orders);
+  };
+  const startRowDrag = useRowDrag(placeSession);
+  const menuQuick = menu !== null && quickById.has(menu.row.workspaceId);
+  const menuScope = menu?.row.pinned ? "pinned" : menuQuick ? "quick" : `project:${menu?.row.workspaceId}`;
+  const moveKeys = menu ? orderKeys(menuScope) : [];
+  const menuKey = !menu ? null : menuScope === "quick" ? menu.row.workspaceId : sessionOrderKey(menu.row);
+  const moveIndex = menuKey === null ? -1 : moveKeys.indexOf(menuKey);
+  const moveSession = (step: 1 | -1) => {
+    if (!menu || menuKey === null || moveIndex < 0) return;
+    restoreSessionFocus.current = menu.trigger;
+    placeSession(menuScope, menuKey, moveKeys[step > 0 ? moveIndex + 2 : moveIndex - 1] ?? null);
   };
 
   return (
@@ -958,7 +984,7 @@ export function Sidebar() {
         {!IS_REMOTE && <NavArrows />}
       </div>
 
-      <div className={`sidebar-body ${scrolling ? "scrolling" : ""}`} onScroll={onScroll} ref={body}>
+      <div className={`sidebar-body ${scrolling ? "scrolling" : ""}`} onPointerDown={startRowDrag} onScroll={onScroll} ref={body}>
         {projectGroups.length === 0 && (
           <button className="sidebar-empty" onClick={() => void addWorkspaceByPicker()} type="button">
             <IconFolder size={18} />
@@ -994,6 +1020,7 @@ export function Sidebar() {
                       setRenaming(null);
                       if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
                     }}
+                    order={{ scope: "pinned", key: sessionOrderKey(row) }}
                     renaming={renaming === row.id}
                     row={row}
                     showProject={manyProjects}
@@ -1128,6 +1155,7 @@ export function Sidebar() {
                               setRenaming(null);
                               if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
                             }}
+                            order={depth === 0 ? { scope: `project:${workspace.id}`, key: sessionOrderKey(row) } : undefined}
                             renaming={renaming === row.id}
                             row={row}
                           />
@@ -1207,6 +1235,7 @@ export function Sidebar() {
                     <li
                       className="session-li"
                       key={workspace.id}
+                      {...orderProps({ scope: "quick", key: workspace.id })}
                       onContextMenu={(event) => {
                         if (IS_REMOTE) return;
                         event.preventDefault();
@@ -1232,6 +1261,7 @@ export function Sidebar() {
                 return top.map((row) => (
                   <SessionRow
                     key={`quick-${row.liveId ?? row.id}`}
+                    order={{ scope: "quick", key: workspace.id }}
                     onMenu={setMenu}
                     onRename={(title) => {
                       setRenaming(null);
